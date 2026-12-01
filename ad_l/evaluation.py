@@ -5,6 +5,7 @@ from unicodedata import normalize
 
 import torch
 
+from ad_l.models import TRANSIENT_MODEL_ERRORS
 from ad_l.roles import PROMPTS
 from ad_l.system import build_system
 from ad_l.training import score_example
@@ -31,21 +32,37 @@ def validate_test_prompt_overlap(examples, role_prompts=None):
         raise ValueError("提示词包含测试题：" + "; ".join(overlaps))
 
 
-def summarize_rows(rows, *, diagnostic=False):
+def summarize_rows(rows, *, diagnostic=False, scored_rows=None):
     calls = [call for row in rows for call in row["result"]["trace"]]
-    usage_complete = bool(calls) and all(call["usage"] is not None for call in calls)
+    usage_complete = bool(calls) and all(call["usage"] is not None and not call.get("retry_error_type") for call in calls)
     known_usage = {name: sum(call["usage"][name] for call in calls if call["usage"] is not None)
                    for name in ("input_tokens", "output_tokens", "total_tokens")}
-    correct = sum(row["correct"] for row in rows)
-    return {"attempted": len(rows), "correct": correct,
-            "accuracy": correct / len(rows) if rows and not diagnostic else None,
-            "diagnostic_ratio": correct / len(rows) if rows and diagnostic else None,
+    scored_rows = rows if scored_rows is None else scored_rows
+    correct = sum(row["correct"] for row in scored_rows)
+    ratio = correct / len(scored_rows) if scored_rows else None
+    return {"attempted": len(rows), "scored": len(scored_rows), "correct": correct,
+            "accuracy": ratio if not diagnostic else None,
+            "diagnostic_ratio": ratio if diagnostic else None,
             "metrics_kind": "mock_or_mixed_diagnostic" if diagnostic else "model_evaluation",
             "failures": sum(row["result"]["status"] == "failed" for row in rows),
-            "model_calls": len(calls), "real_api_calls": sum(call["real_api_attempted"] for call in calls),
+            "model_calls": len(calls),
+            "real_api_calls": sum(call.get("real_api_attempts", call["real_api_attempted"]) for call in calls),
             "elapsed_seconds": sum(row["elapsed_seconds"] for row in rows),
             "usage": known_usage if usage_complete else None, "known_usage": known_usage,
             "usage_complete": usage_complete}
+
+
+def summarize_evaluation(rows, diagnostics):
+    by_group = {name: [] for name in diagnostics}
+    for row in rows:
+        by_group[row["group"]].append(row)
+    successful = {name: {(row["dataset"], row["sample_id"]) for row in group
+                         if row["result"]["status"] == "success"} for name, group in by_group.items()}
+    shared = set.intersection(*successful.values())
+    return {name: summarize_rows(group, diagnostic=diagnostics[name],
+                                  scored_rows=[row for row in group if row["result"]["status"] == "success"
+                                               and (row["dataset"], row["sample_id"]) in shared])
+            for name, group in by_group.items()}
 
 
 def uses_mock_models(policy, team, adapters):
@@ -54,7 +71,8 @@ def uses_mock_models(policy, team, adapters):
 
 
 def evaluate_examples(policy, examples, team, adapters, *, seed=0, mode="sampled", threshold=0.5,
-                      temperature=1.0, allow_real_api=False, should_stop=None, progress=None, group="current"):
+                      temperature=1.0, allow_real_api=False, should_stop=None, progress=None, group="current",
+                      retry_transient=False, continue_on_transient=False):
     policy.eval()
     generator = torch.Generator().manual_seed(seed)
     diagnostic = uses_mock_models(policy, team, adapters)
@@ -67,7 +85,8 @@ def evaluate_examples(policy, examples, team, adapters, *, seed=0, mode="sampled
         started = perf_counter()
         with torch.no_grad():
             sampled = policy.sample(generator, mode=mode, threshold=threshold, temperature=temperature)
-        graph = build_system(team, sampled.execution, adapters, allow_real_api=allow_real_api, should_stop=should_stop)
+        graph = build_system(team, sampled.execution, adapters, allow_real_api=allow_real_api,
+                             should_stop=should_stop, retry_transient=retry_transient)
         state = graph.invoke({"task": example.task, "answer_type": example.answer_type, "dataset": example.dataset})
         if state["status"] == "cancelled" and not state["trace"]:
             status = "cancelled"
@@ -82,7 +101,14 @@ def evaluate_examples(policy, examples, team, adapters, *, seed=0, mode="sampled
         rows.append(row)
         if progress is not None:
             progress(row)
-        if state["status"] != "success":
-            status = "cancelled" if state["status"] == "cancelled" else "failed"
-            break
-    return {"status": status, "rows": rows, "summary": summarize_rows(rows, diagnostic=diagnostic)}
+        if state["status"] == "success":
+            continue
+        if state["status"] == "failed" and continue_on_transient:
+            call = state["trace"][-1]
+            if call["real_api_attempted"] and call["error_kind"] in TRANSIENT_MODEL_ERRORS:
+                status = "completed_with_errors"
+                continue
+        status = "cancelled" if state["status"] == "cancelled" else "failed"
+        break
+    summary = summarize_evaluation(rows, {group: diagnostic})[group]
+    return {"status": status, "rows": rows, "summary": summary}

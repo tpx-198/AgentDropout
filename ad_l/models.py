@@ -6,10 +6,52 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from openai import APIConnectionError, APIStatusError, APITimeoutError
+from langchain_core.exceptions import (
+    ContextOverflowError, ModelAuthenticationError, ModelConnectionError, ModelInvalidRequestError,
+    ModelNotFoundError, ModelPermissionDeniedError, ModelRateLimitError, ModelTimeoutError,
+)
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langsmith import tracing_context
+
+
+TRANSIENT_MODEL_ERRORS = frozenset({"timeout", "connection"})
+
+
+def model_error_kind(error):
+    """Classify failures without retaining provider response bodies or request headers."""
+    for types, kind in (
+        ((ModelTimeoutError, APITimeoutError, TimeoutError), "timeout"),
+        ((ModelConnectionError, APIConnectionError), "connection"),
+        ((ContextOverflowError,), "context_overflow"),
+        ((ModelNotFoundError,), "model_not_found"),
+        ((ModelAuthenticationError,), "authentication"),
+        ((ModelPermissionDeniedError,), "permission"),
+        ((ModelRateLimitError,), "rate_limit"),
+        ((ModelInvalidRequestError,), "invalid_request"),
+    ):
+        if isinstance(error, types):
+            return kind
+    if isinstance(error, APIStatusError):
+        return {400: "invalid_request", 401: "authentication", 403: "permission", 404: "model_not_found",
+                408: "timeout", 429: "rate_limit", 504: "timeout"}.get(error.status_code, "provider_error")
+    return "unknown"
+
+
+def model_error_details(error, elapsed_seconds):
+    details = {"error_type": type(error).__name__, "error_kind": model_error_kind(error),
+               "elapsed_seconds": elapsed_seconds, "cause_types": []}
+    cause = error.__cause__
+    for _ in range(4):
+        if cause is None:
+            break
+        details["cause_types"].append(type(cause).__name__)
+        cause = cause.__cause__
+    if isinstance(error, APIStatusError):
+        details["http_status"] = error.status_code
+    return details
 
 
 @dataclass(frozen=True)

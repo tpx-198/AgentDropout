@@ -71,7 +71,7 @@ def score_example(answer: str, example: Example):
 
 
 def train_step(policy, optimizer, examples, adapters, generator, *, sparsity=0.01, temperature=1.0,
-               allow_real_api=False, roles=None, role_prompts=None, should_stop=None):
+               allow_real_api=False, roles=None, role_prompts=None, should_stop=None, retry_transient=False):
     if not examples or not math.isfinite(sparsity) or sparsity < 0:
         raise ValueError("Provide a nonempty batch and a finite nonnegative sparsity coefficient")
     if any(example.split != "train" for example in examples):
@@ -86,7 +86,8 @@ def train_step(policy, optimizer, examples, adapters, generator, *, sparsity=0.0
     optimizer.zero_grad(set_to_none=True)
     for example in examples:
         sampled = policy.sample(generator, temperature=temperature)
-        graph = build_system(team, sampled.execution, adapters, allow_real_api=allow_real_api, should_stop=should_stop)
+        graph = build_system(team, sampled.execution, adapters, allow_real_api=allow_real_api,
+                             should_stop=should_stop, retry_transient=retry_transient)
         state = graph.invoke({"task": example.task, "answer_type": example.answer_type, "dataset": example.dataset})
         score = score_example(state["answer"], example) if state["status"] == "success" else {"prediction": None, "correct": False}
         reward = float(score["correct"])

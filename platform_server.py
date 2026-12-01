@@ -61,7 +61,7 @@ def make_handler(service, token):
                     examples = {role: PROMPTS["roles"][role]["system"] for role in ROLE_CYCLE}
                     examples["FinalRefer"] = PROMPTS["decision"]["system"]
                     self._reply(200, {**service.store.public(), "token": token, "datasets": service.dataset_catalog(),
-                                      "node_pruning": True, "team_preserving_import": True,
+                                      "node_pruning": True, "team_preserving_import": True, "evaluation_continues_on_transient": True,
                                       "roles": list(ROLE_CYCLE), "role_examples": examples,
                                       "jobs": service.history(), "checkpoints": service.checkpoints()})
                 elif path == "/api/jobs":

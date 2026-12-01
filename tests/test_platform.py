@@ -11,10 +11,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from httpx import ReadError, Request, Response
+from langchain_openai.chat_models.base import OpenAIConnectionError, OpenAIModelNotFoundError, OpenAITimeoutError
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage
 
-from ad_l.models import ModelAdapter
+from ad_l.models import ModelAdapter, ModelSettings, create_model
 from ad_l.platform_service import PlatformService, SettingsStore, default_config
 from ad_l.roles import PROMPTS, create_team
 from ad_l.topology import load_policy
@@ -94,6 +96,80 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(baseline, trained)
         self.assertTrue(all(row['split'] == 'test' for row in rows))
         self.assertEqual(result['summary']['trained']['attempted'], 8)
+
+    def test_paired_evaluation_continues_after_transport_errors_and_scores_matched_samples(self):
+        self.config['training'].update(datasets=['gsm8k'], steps=1, batch_size=1)
+        training = self.service.submit('train', self.config)
+        self.wait_for_idle()
+        self.assertEqual(self.service.public_job(training['id'])['status'], 'completed')
+        self.config['evaluation'].update(datasets=['gsm8k'], limit=3, checkpoint=f"job:{training['id']}")
+        self.config['models']['agent_1'].update(backend='openai', model='test-model', timeout=180)
+        self.service.store.save(self.config, {'agent_1': 'stub-key'})
+
+        request = Request('POST', 'https://example.com/v1/chat/completions')
+        disconnect = OpenAIConnectionError(message='private-provider-message', request=request)
+        disconnect.__cause__ = ReadError('private-transport-message', request=request)
+        missing = OpenAIModelNotFoundError('private-model-error', response=Response(404, request=request), body=None)
+        answer = AIMessage(content='The answer is 5')
+        settings = ModelSettings(backend='openai', model='test-model', timeout=180)
+        real_stub = ModelAdapter(FakeListChatModel(responses=['The answer is 5']), settings)
+
+        def model_factory(settings, **kwargs):
+            return real_stub if settings.backend == 'openai' else create_model(settings, **kwargs)
+
+        cases = (
+            (True, 2, [disconnect], 'completed', 13, 'baseline'),
+            (True, 2, [disconnect, disconnect], 'completed_with_errors', 12, 'baseline'),
+            (False, 2, [disconnect], 'completed_with_errors', 11, 'baseline'),
+            (True, 8, [disconnect, disconnect], 'completed_with_errors', 12, 'trained'),
+            (True, 2, [missing], 'failed', 3, 'baseline'),
+        )
+        for retry, successes_before_error, errors, status, expected_calls, error_group in cases:
+            with self.subTest(retry=retry, status=status, group=error_group):
+                if retry:
+                    self.config['evaluation'].pop('retry_transient', None)
+                else:
+                    self.config['evaluation']['retry_transient'] = False
+                plan = self.service.plan(self.config, 'evaluate')
+                self.assertEqual(plan['real_api_calls'], 12)
+                self.assertEqual(plan['real_api_attempt_limit'], 24 if retry else 12)
+                attempts = [*([answer] * successes_before_error), *errors, *([answer] * 12)]
+                with patch('ad_l.platform_service.create_model', side_effect=model_factory), \
+                        patch.object(real_stub, 'invoke', side_effect=attempts) as invoke:
+                    job = self.service.submit('evaluate', self.config, allow_real_api=True)
+                    self.wait_for_idle()
+                record = self.service.export(job['id'])
+                summary = record['summary']
+                self.assertEqual(summary['status'], status, summary['message'])
+                self.assertNotIn('private-', json.dumps(record))
+                self.assertEqual(invoke.call_count, expected_calls)
+                rows = record['details']['rows']
+                baseline = [row for row in rows if row['group'] == 'baseline']
+                trained = [row for row in rows if row['group'] == 'trained']
+                self.assertTrue(baseline[0]['correct'])
+                failed_call = next(call for row in rows if row['group'] == error_group
+                                   for call in row['result']['trace'] if 'attempt_errors' in call)
+                self.assertEqual(len(failed_call['attempt_errors']), len(errors))
+                if errors[0] is disconnect:
+                    self.assertEqual(failed_call['attempt_errors'][0]['cause_types'], ['ReadError'])
+                else:
+                    self.assertEqual(failed_call['attempt_errors'][0]['http_status'], 404)
+                if retry and errors[0] is disconnect:
+                    calls = invoke.call_args_list
+                    self.assertEqual(calls[successes_before_error], calls[successes_before_error + 1])
+                if status == 'failed':
+                    self.assertEqual(trained, [])
+                    self.assertIn('初始拓扑组', summary['message'])
+                    self.assertIn('接口找不到该模型', summary['message'])
+                else:
+                    self.assertEqual([row['sample_id'] for row in baseline], [row['sample_id'] for row in trained])
+                    self.assertEqual(len(baseline), 3)
+                    self.assertTrue(all(group[-1]['correct'] for group in (baseline, trained)))
+                    for group in summary['summary'].values():
+                        self.assertEqual(group['scored'], 3 if status == 'completed' else 2)
+                        self.assertEqual(group['diagnostic_ratio'], 1.0)
+                    if status == 'completed_with_errors':
+                        self.assertIn('两组均完成 2 / 3 题', summary['message'])
 
     def test_import_preserves_manually_selected_team_size(self):
         path = self.root / "configs" / "agents.json"
@@ -309,6 +385,49 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(record['summary']['status'], 'completed')
         self.assertEqual(record['summary']['summary']['current']['real_api_calls'], 2)
         self.assertNotIn('private-live-stub-key', json.dumps(record))
+
+    def test_training_recovers_a_transient_timeout_and_reports_unavailable_models(self):
+        self.config['training'].update(datasets=['gsm8k'], steps=1, batch_size=1)
+        self.config['models']['agent_1'].update(backend='openai', model='test-model', timeout=60)
+        self.service.store.save(self.config, {'agent_1': 'private-stub-key'})
+        plan = self.service.plan(self.config, 'train')
+        self.assertEqual(plan['real_api_calls'], 2)
+        self.assertEqual(plan['real_api_attempt_limit'], 4)
+        disabled = copy.deepcopy(self.config)
+        disabled['training']['retry_transient'] = False
+        self.assertEqual(self.service.plan(disabled, 'train')['real_api_attempt_limit'], 2)
+
+        request = Request('POST', 'https://example.com/v1/chat/completions')
+        timeout = OpenAITimeoutError(request)
+        missing = OpenAIModelNotFoundError('private-response-body', response=Response(404, request=request), body=None)
+        answer = AIMessage(content='The answer is 5', usage_metadata={'input_tokens': 3, 'output_tokens': 4, 'total_tokens': 7})
+        for failures, status, attempts in (([timeout], 'completed', 3), ([timeout, timeout], 'failed', 2),
+                                          ([missing], 'failed', 1)):
+            with self.subTest(failures=failures, status=status):
+                def factory(settings, **kwargs):
+                    return ModelAdapter(FakeListChatModel(responses=['The answer is 5']), settings)
+
+                with patch('ad_l.platform_service.create_model', side_effect=factory), \
+                        patch('ad_l.models.ModelAdapter.invoke', side_effect=[*failures, *([answer] * 9)]):
+                    job = self.service.submit('train', self.config, allow_real_api=True)
+                    self.wait_for_idle()
+                record = self.service.export(job['id'])
+                summary = record['summary']
+                self.assertEqual(summary['status'], status, summary['message'])
+                self.assertEqual(summary['summary']['real_api_calls'], attempts)
+                self.assertIsNone(summary['summary']['usage'])
+                first_call = record['details']['rows'][0]['result']['trace'][0]
+                self.assertEqual(first_call['retry_error_type'], None if failures[0] is missing else 'OpenAITimeoutError')
+                if status == 'completed':
+                    self.assertEqual(summary['completed_steps'], 1)
+                    self.assertEqual(summary['summary']['model_calls'], 9)
+                    self.assertGreater(summary['summary']['known_usage']['total_tokens'], 0)
+                elif failures[0] is missing:
+                    self.assertIn('接口找不到该模型', summary['message'])
+                    self.assertNotIn('private-response-body', json.dumps(record))
+                else:
+                    self.assertIn('请求超时（配置 60 秒）', summary['message'])
+                    self.assertIn('已重试一次', summary['message'])
 
     def test_restart_marks_an_incomplete_job_interrupted(self):
         identity = 'a' * 32

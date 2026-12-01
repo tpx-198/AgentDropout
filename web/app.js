@@ -9,7 +9,7 @@ const datasetNames = { gsm8k: "GSM8K", aqua: "AQuA", svamp: "SVAMP", multiarith:
 const datasetTypes = { aqua: "单选", aptbench_swe: "单选 / 文本补全", aptbench_dr: "单选 / 多选 / 文本补全",
   aptbench_tool: "工具名称 / 参数补全", aptbench_math: "单选 / 判断" };
 const roleNames = { "Math Solver": "数学求解", "Mathematical Analyst": "数学分析", "Programming Expert": "编程专家", Inspector: "检查员", FinalRefer: "最终汇总" };
-const statusNames = { queued: "准备中", running: "执行中", cancelling: "正在取消", completed: "已完成", cancelled: "已取消", failed: "失败", interrupted: "已中断", success: "完成" };
+const statusNames = { queued: "准备中", running: "执行中", cancelling: "正在取消", completed: "已完成", completed_with_errors: "评测结束 · 有失败题目", cancelled: "已取消", failed: "失败", interrupted: "已中断", success: "完成" };
 const state = { config: null, token: "", roles: [], datasets: [], keyPresent: {}, pendingKeys: {}, clearKeys: new Set(),
   jobs: [], checkpoints: [], kind: "train", page: "workspace", selectedJob: null, job: null, preview: null,
   previewKey: "", nodePruningSupported: false, teamPreservingImport: false, roleExamples: null,
@@ -134,6 +134,7 @@ const bindings = {
   "eval-node-prune": ["evaluation", "node_prune_count"], "eval-limit": ["evaluation", "limit"],
   "eval-mode": ["evaluation", "mode"], "eval-threshold": ["evaluation", "threshold"]
 };
+const retryFields = { "train-retry-transient": "training", "eval-retry-transient": "evaluation" };
 
 function syncForms() {
   for (const [id, [section, field]] of Object.entries(bindings)) $("#" + id).value = state.config[section][field] ?? 0;
@@ -144,6 +145,11 @@ function syncForms() {
   $("#role-config-unavailable").hidden = Boolean(state.roleExamples);
   $("#sampling-temperature").value = state.config.sampling_temperature;
   $("#compare").checked = state.config.evaluation.compare;
+  for (const [id, section] of Object.entries(retryFields)) {
+    const enabled = state.config[section].retry_transient;
+    $("#" + id).checked = enabled === true;
+    $("#" + id).disabled = enabled === undefined;
+  }
   const roundSelect = $("#preview-round");
   const previousRound = Number(roundSelect.value || 0);
   roundSelect.innerHTML = Array.from({ length: state.config.topology.rounds }, (_, index) => `<option value="${index}">第 ${index + 1} 轮</option>`).join("");
@@ -205,11 +211,12 @@ function updateNumbers() {
   $("#budget-total").innerHTML = `${Number.isFinite(total) ? total.toLocaleString() : "—"}<small>次</small>`;
   $("#budget-team").textContent = `${config.topology.agents} / ${rounds}`;
   $("#budget-examples").textContent = examples;
-  $("#budget-real").textContent = (examplesPerGroup * budget.real).toLocaleString();
+  const retry = config[training ? "training" : "evaluation"].retry_transient;
+  $("#budget-real").textContent = (examplesPerGroup * budget.real * (retry ? 2 : 1)).toLocaleString();
   $("#budget-backend").textContent = budget.real ? "API ENABLED" : "MOCK";
   $("#run-environment").textContent = budget.real ? "独立模型 API" : "本地模拟";
   $("#real-consent").hidden = budget.real === 0;
-  $("#budget-note").textContent = budget.real ? "真实请求使用各节点已保存的 API 配置。取消任务将在当前请求结束后生效。" : "模拟回答用于验证流程，结果标记为模拟诊断。";
+  $("#budget-note").textContent = budget.real ? `${retry ? "真实 API 调用上限含每次最多一次重试。" : "真实请求使用已保存的 API 配置。"}取消任务将在当前请求结束后生效。` : "模拟回答用于验证流程，结果标记为模拟诊断。";
   const active = state.jobs.some((job) => ["queued", "running", "cancelling"].includes(job.status));
   $("#start-job").disabled = active;
   $("#start-job").textContent = active ? "任务执行中…" : state.kind === "train" ? "开始拓扑训练 ↗" : "开始测试集评测 ↗";
@@ -350,11 +357,17 @@ function formatRatio(value) {
   return value == null ? "—" : `${(value * 100).toFixed(1)}%`;
 }
 
+function formatTokenUsage(summary) {
+  if (summary.usage) return summary.usage.total_tokens.toLocaleString();
+  const known = summary.known_usage?.total_tokens ?? 0;
+  return known > 0 ? `${known.toLocaleString()}（已知）` : "未测得";
+}
+
 function metricCards(summary, labelPrefix = "") {
   const diagnostic = summary.metrics_kind === "mock_or_mixed_diagnostic";
   return [[labelPrefix + (diagnostic ? "模拟诊断命中率" : "正确率"), formatRatio(diagnostic ? summary.diagnostic_ratio : summary.accuracy)],
     ["模型调用", (summary.model_calls || 0).toLocaleString()],
-    ["总 Token", summary.usage ? summary.usage.total_tokens.toLocaleString() : "未测得"],
+    ["Token 用量", formatTokenUsage(summary)],
     ["累计答题耗时", `${(summary.elapsed_seconds || 0).toFixed(2)} s`]]
     .map(([label, value]) => `<div class="result-stat"><span>${label}</span><strong>${value}</strong></div>`).join("");
 }
@@ -377,6 +390,12 @@ function renderJob() {
   $("#download-checkpoint").href = `/api/jobs/${job.id}/checkpoint`;
   const groups = job.kind === "train" ? { training: job.summary } : job.summary;
   const summary = { ...(groups.trained || groups.current || groups.training || groups.baseline || {}) };
+  const paired = Boolean(groups.baseline && groups.trained);
+  const comparisonPending = paired && !["completed", "completed_with_errors"].includes(job.status);
+  if (comparisonPending) {
+    summary.accuracy = null;
+    summary.diagnostic_ratio = null;
+  }
   if (Object.keys(groups).length > 1) {
     const values = Object.values(groups);
     summary.model_calls = values.reduce((total, value) => total + value.model_calls, 0);
@@ -384,10 +403,13 @@ function renderJob() {
     summary.usage = values.every((value) => value.usage) ? {
       total_tokens: values.reduce((total, value) => total + value.usage.total_tokens, 0)
     } : null;
+    summary.known_usage = {
+      total_tokens: values.reduce((total, value) => total + ((value.known_usage ?? value.usage)?.total_tokens ?? 0), 0)
+    };
   }
   $("#result-stats").innerHTML = metricCards(summary, groups.trained ? "训练后 · " : "");
   const groupNames = { training: "训练", current: "当前拓扑", baseline: "初始拓扑", trained: "训练后拓扑" };
-  $("#comparison-table").innerHTML = Object.keys(groups).length > 1 ? `<div class="comparison table-wrap"><table><thead><tr><th>对照组</th><th>正确率 / 诊断比例</th><th>已执行题数</th><th>模型调用</th><th>真实调用</th><th>总 Token</th></tr></thead><tbody>${Object.entries(groups).map(([name, value]) => `<tr><td>${groupNames[name]}</td><td>${formatRatio(value.accuracy ?? value.diagnostic_ratio)}</td><td>${value.attempted}</td><td>${value.model_calls}</td><td>${value.real_api_calls}</td><td>${value.usage ? value.usage.total_tokens : "未测得"}</td></tr>`).join("")}</tbody></table></div>` : "";
+  $("#comparison-table").innerHTML = paired ? `<div class="comparison table-wrap"><table><thead><tr><th>对照组</th><th>正确率 / 诊断比例</th><th>计分 / 已处理</th><th>模型调用</th><th>真实调用</th><th>Token 用量</th></tr></thead><tbody>${Object.entries(groups).map(([name, value]) => `<tr><td>${groupNames[name]}</td><td>${comparisonPending ? "对比未完成" : formatRatio(value.accuracy ?? value.diagnostic_ratio)}</td><td>${value.scored ?? (comparisonPending ? "—" : value.attempted)} / ${value.attempted}</td><td>${value.model_calls}</td><td>${value.real_api_calls}</td><td>${formatTokenUsage(value)}</td></tr>`).join("")}</tbody></table></div>` : "";
   $("#result-rows").innerHTML = job.rows.slice(-100).map((row, index) => `<tr data-result-index="${Math.max(0, job.rows.length - 100) + index}"><td><span>${escape(row.sample_id)}</span><small>${datasetNames[row.dataset]}</small></td><td>${groupNames[row.group] || row.group}</td><td>${escape(row.target)}</td><td>${escape(row.prediction ?? "—")}</td><td>${row.status === "success" ? `<span class="badge ${row.correct ? "teal" : "neutral"}">${row.correct ? "命中" : "未命中"}</span>` : statusBadge(row.status)}</td><td>${row.elapsed_seconds.toFixed(2)} s</td></tr>`).join("");
   $("#rows-note").textContent = job.rows.length > 100 ? "页面展示最近 100 条记录，完整结果可导出。点击样本查看详情。" : "点击样本行查看完整回答与逐节点调用记录。";
   $("#loss-area").hidden = !job.losses.length;
@@ -418,13 +440,24 @@ async function selectJob(identity) {
   setTimeout(() => $("#job-panel").scrollIntoView({ behavior: "smooth", block: "start" }), 100);
 }
 
+function renderAttemptErrors(call) {
+  if (!call.attempt_errors?.length) {
+    return call.retry_error_type ? `<p>首次请求失败 · ${escape(call.retry_error_type)}</p>` : "";
+  }
+  return call.attempt_errors.map((attempt, index) => {
+    const cause = attempt.cause_types.length ? ` · ${attempt.cause_types.join(" → ")}` : "";
+    const status = attempt.http_status ? ` · HTTP ${attempt.http_status}` : "";
+    return `<p>第 ${index + 1} 次请求失败 · ${attempt.elapsed_seconds.toFixed(2)} 秒 · ${escape(attempt.error_type + status + cause)}</p>`;
+  }).join("");
+}
+
 async function showRow(index) {
   try {
     const result = await api(`/api/jobs/${state.selectedJob}/export`);
     const row = result.details.rows?.[index];
     if (!row) throw new Error("该记录仍在写入，请稍后查看");
     $("#detail-title").textContent = row.sample_id;
-    $("#detail-content").innerHTML = `<h3>题目</h3><pre>${escape(row.result.task)}</pre><h3>最终回答 · 标准答案 ${escape(row.target)}</h3><pre>${escape(row.result.answer || "任务尚未生成最终回答")}</pre><h3>通信与模型调用</h3>${row.result.trace.map((call) => `<details><summary>第 ${call.round} 轮 · ${escape(call.node_id)} · ${escape(call.role)}${call.error_type ? ` · ${escape(call.error_type)}` : ""}</summary><p>轮内可见 ${escape(Object.keys(call.spatial).join(", ") || "无")} · 跨轮可见 ${escape(Object.keys(call.temporal).join(", ") || "无")}</p><pre>${escape(call.output ?? "调用失败")}</pre><details><summary>查看发送的完整消息</summary><pre>${escape(call.messages.map((message) => `${message.role.toUpperCase()}\n${message.content}`).join("\n\n"))}</pre></details></details>`).join("")}`;
+    $("#detail-content").innerHTML = `<h3>题目</h3><pre>${escape(row.result.task)}</pre><h3>最终回答 · 标准答案 ${escape(row.target)}</h3><pre>${escape(row.result.answer || "任务尚未生成最终回答")}</pre><h3>通信与模型调用</h3>${row.result.trace.map((call) => `<details><summary>第 ${call.round} 轮 · ${escape(call.node_id)} · ${escape(call.role)}${call.error_type ? ` · ${escape(call.error_type)}` : ""}${call.retry_error_type ? " · 重试 1 次" : ""}</summary><p>轮内可见 ${escape(Object.keys(call.spatial).join(", ") || "无")} · 跨轮可见 ${escape(Object.keys(call.temporal).join(", ") || "无")}</p>${renderAttemptErrors(call)}<pre>${escape(call.output ?? "调用失败")}</pre><details><summary>查看发送的完整消息</summary><pre>${escape(call.messages.map((message) => `${message.role.toUpperCase()}\n${message.content}`).join("\n\n"))}</pre></details></details>`).join("")}`;
     $("#detail-dialog").showModal();
   } catch (error) { toast(error.message, true); }
 }
@@ -480,6 +513,9 @@ function bindEvents() {
   }
   $("#sampling-temperature").addEventListener("input", (event) => { state.config.sampling_temperature = Number(event.target.value); dirty(); });
   $("#compare").addEventListener("change", (event) => { state.config.evaluation.compare = event.target.checked; dirty(); });
+  for (const [id, section] of Object.entries(retryFields)) {
+    $("#" + id).addEventListener("change", (event) => { state.config[section].retry_transient = event.target.checked; dirty(); });
+  }
   $("#checkpoint").addEventListener("change", (event) => { state.config.evaluation.checkpoint = event.target.value; dirty(); schedulePreview(); });
   $("#preview-round").addEventListener("change", renderGraph);
   $("#refresh-preview").addEventListener("click", refreshPreview);
@@ -579,7 +615,7 @@ function bindEvents() {
   $("#check-plan").addEventListener("click", async () => {
     try {
       const plan = await api("/api/plan", { config: state.config, kind: state.kind });
-      toast(`数据校验通过 · 样本池 ${plan.selected} 题 · 模型调用上限 ${plan.model_calls} 次 · 真实调用 ${plan.real_api_calls} 次`);
+      toast(`数据校验通过 · 样本池 ${plan.selected} 题 · 模型调用上限 ${plan.model_calls} 次 · 真实 API 调用上限 ${plan.real_api_attempt_limit ?? plan.real_api_calls} 次`);
     } catch (error) { toast(error.message, true); }
   });
   $("#cancel-job").addEventListener("click", async () => {
@@ -601,6 +637,7 @@ function bindEvents() {
 async function bootstrap() {
   try {
     const result = await api("/api/bootstrap");
+    $("#evaluation-continuation-note").hidden = result.evaluation_continues_on_transient !== true;
     state.nodePruningSupported = result.node_pruning === true;
     state.teamPreservingImport = result.team_preserving_import === true;
     state.roleExamples = result.role_examples ?? null;

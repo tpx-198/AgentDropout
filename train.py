@@ -30,6 +30,8 @@ def main():
     parser.add_argument("--lr", type=float, default=0.05)
     parser.add_argument("--sparsity", type=float, default=0.01)
     parser.add_argument("--prune-rate", type=float, default=0.25)
+    parser.add_argument("--retry-transient", action=argparse.BooleanOptionalAction, default=True,
+                        help="Retry timed-out or disconnected model requests once during training (default: enabled)")
     parser.add_argument("--output", type=Path, default=ROOT / "checkpoints/topology.pt")
     args = parser.parse_args()
     try:
@@ -59,6 +61,7 @@ def main():
         if agent_config is not None:
             plan.update(model_call_plan(agent_config, team, policy.config.rounds, args.steps * args.batch_size,
                                         calls_by_node=plan["planned_model_calls_by_agent"]))
+        plan["real_api_attempt_limit"] = plan["planned_real_api_calls"] * (2 if args.retry_transient else 1)
         if args.plan:
             print(json.dumps(plan, ensure_ascii=False, indent=2))
             return
@@ -76,7 +79,8 @@ def main():
     metadata = {**plan, "settings": {node: asdict(value) for node, value in settings.items()},
                 "roles": [agent.role for agent in team[:-1]],
                 "hyperparameters": {name: getattr(args, name) for name in (
-                    "seed", "steps", "batch_size", "lr", "sparsity", "prune_rate", "node_prune_count", "sampling_temperature")},
+                    "seed", "steps", "batch_size", "lr", "sparsity", "prune_rate", "node_prune_count",
+                    "sampling_temperature", "retry_transient")},
                 "metrics_kind": metrics_kind,
                 "prompt_source": PROMPTS["source"], "history": history, "pruning": None,
                 "versions": {name: version(name) for name in ("torch", "langgraph", "langchain-core", "langchain-deepseek")}}
@@ -84,7 +88,8 @@ def main():
         batch = [examples[(step * args.batch_size + offset) % len(examples)] for offset in range(args.batch_size)]
         report = train_step(policy, optimizer, batch, adapters, generator, sparsity=args.sparsity,
                             temperature=args.sampling_temperature, allow_real_api=args.deepseek or args.allow_real_api,
-                            roles=metadata["roles"], role_prompts=metadata["role_prompts"])
+                            roles=metadata["roles"], role_prompts=metadata["role_prompts"],
+                            retry_transient=args.retry_transient)
         history.append({"step": step + 1, **report})
         real_calls = sum(episode["result"]["real_api_calls"] for item in history for episode in item["episodes"])
         metadata.update(real_api_calls=real_calls, completed_steps=step + int(report["status"] == "success"),
@@ -92,7 +97,11 @@ def main():
         save_policy(args.output, policy, metadata)
         print(f"Step {step + 1}/{args.steps} | status {report['status']} | loss {report.get('loss')} | real calls {real_calls}")
         if report["status"] != "success":
-            raise SystemExit("Model execution failed; the current batch was not updated")
+            episode = report["episodes"][-1]
+            call = episode["result"]["trace"][-1]
+            raise SystemExit(f"{episode['sample_id']} | {call['node_id']} | round {call['round']} | "
+                             f"{call['error_type']} | API attempts {call['real_api_attempts']}. "
+                             "The current batch was not updated.")
     node_pruning = policy.prune_nodes(args.node_prune_count)
     pruning = policy.prune(args.prune_rate)
     metadata.update(pruning=pruning, node_pruning=node_pruning, status="success")

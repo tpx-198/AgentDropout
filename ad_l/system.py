@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from typing_extensions import TypedDict
 
 from ad_l.datasets import ANSWER_TYPES
-from ad_l.models import ModelAdapter
+from ad_l.models import TRANSIENT_MODEL_ERRORS, ModelAdapter, model_error_details, model_error_kind
 from ad_l.roles import Agent, decision_messages, worker_messages
 from ad_l.topology import topological_order
 
@@ -70,7 +70,7 @@ def validate_execution(execution: dict, workers: int):
 
 
 def build_system(team: tuple[Agent, ...], execution: dict, adapters: dict[str, ModelAdapter], *,
-                 allow_real_api=False, should_stop=None):
+                 allow_real_api=False, should_stop=None, retry_transient=False):
     if (len(team) < 2 or team[-1].role != "FinalRefer"
             or len({agent.node_id for agent in team}) != len(team)):
         raise ValueError("A team requires unique IDs and a final decision-maker")
@@ -102,6 +102,8 @@ def build_system(team: tuple[Agent, ...], execution: dict, adapters: dict[str, M
         final = worker_index is None
         agent = team[-1] if final else workers[worker_index]
         adapter = adapters[agent.node_id]
+        real = adapter.settings.backend != "mock"
+        attempt_limit = 2 if real and retry_transient else 1
 
         def prepare(state):
             answer_type = state.get("answer_type", "numeric")
@@ -119,7 +121,8 @@ def build_system(team: tuple[Agent, ...], execution: dict, adapters: dict[str, M
                                            dataset=dataset, instructions=agent.instructions)
             return messages, spatial, temporal
 
-        def complete(state, messages, spatial, temporal, started, response=None, error=None):
+        def complete(state, messages, spatial, temporal, started, attempt, attempt_errors, *,
+                     response=None, error=None, cancelled=False):
             if error is None and (not isinstance(response, AIMessage) or not isinstance(response.content, str)):
                 error = TypeError("Expected an AIMessage with textual content")
             entry = {"node_id": agent.node_id, "role": agent.label, "round": round_index + 1,
@@ -128,17 +131,21 @@ def build_system(team: tuple[Agent, ...], execution: dict, adapters: dict[str, M
                      "output": response.content if error is None else None,
                      "usage": response.usage_metadata if isinstance(response, AIMessage) else None,
                      "elapsed_seconds": perf_counter() - started, "settings": asdict(adapter.settings),
-                     "real_api_attempted": adapter.settings.backend != "mock",
-                     "error_type": type(error).__name__ if error else None}
+                     "real_api_attempted": real, "real_api_attempts": int(real) * attempt,
+                     "retry_error_type": attempt_errors[0]["error_type"] if attempt > 1 else None,
+                     "error_type": type(error).__name__ if error else None,
+                     "error_kind": model_error_kind(error) if error else None}
+            if attempt_errors:
+                entry["attempt_errors"] = attempt_errors
             trace = [*state["trace"], entry]
             usage = None
-            if all(call["usage"] is not None for call in trace):
+            if all(call["usage"] is not None and not call["retry_error_type"] for call in trace):
                 usage = {key: sum(call["usage"][key] for call in trace)
                          for key in ("input_tokens", "output_tokens", "total_tokens")}
             update = {"trace": trace, "model_calls": len(trace), "usage": usage,
-                      "real_api_calls": sum(call["real_api_attempted"] for call in trace)}
+                      "real_api_calls": sum(call["real_api_attempts"] for call in trace)}
             if error is not None:
-                update["status"] = "failed"
+                update["status"] = "cancelled" if cancelled else "failed"
             elif final:
                 update.update(answer=response.content, status="success")
             else:
@@ -150,22 +157,40 @@ def build_system(team: tuple[Agent, ...], execution: dict, adapters: dict[str, M
                 return {"status": "cancelled"}
             messages, spatial, temporal = prepare(state)
             started = perf_counter()
-            try:
-                response = adapter.invoke(messages)
-            except Exception as error:
-                return complete(state, messages, spatial, temporal, started, error=error)
-            return complete(state, messages, spatial, temporal, started, response=response)
+            attempt_errors = []
+            for attempt in range(1, attempt_limit + 1):
+                attempt_started = perf_counter()
+                try:
+                    response = adapter.invoke(messages)
+                except Exception as error:
+                    details = model_error_details(error, perf_counter() - attempt_started)
+                    attempt_errors.append(details)
+                    cancelled = should_stop is not None and should_stop()
+                    if not cancelled and attempt < attempt_limit and details["error_kind"] in TRANSIENT_MODEL_ERRORS:
+                        continue
+                    return complete(state, messages, spatial, temporal, started, attempt, attempt_errors,
+                                    error=error, cancelled=cancelled)
+                return complete(state, messages, spatial, temporal, started, attempt, attempt_errors, response=response)
 
         async def ainvoke(state):
             if should_stop is not None and should_stop():
                 return {"status": "cancelled"}
             messages, spatial, temporal = prepare(state)
             started = perf_counter()
-            try:
-                response = await adapter.ainvoke(messages)
-            except Exception as error:
-                return complete(state, messages, spatial, temporal, started, error=error)
-            return complete(state, messages, spatial, temporal, started, response=response)
+            attempt_errors = []
+            for attempt in range(1, attempt_limit + 1):
+                attempt_started = perf_counter()
+                try:
+                    response = await adapter.ainvoke(messages)
+                except Exception as error:
+                    details = model_error_details(error, perf_counter() - attempt_started)
+                    attempt_errors.append(details)
+                    cancelled = should_stop is not None and should_stop()
+                    if not cancelled and attempt < attempt_limit and details["error_kind"] in TRANSIENT_MODEL_ERRORS:
+                        continue
+                    return complete(state, messages, spatial, temporal, started, attempt, attempt_errors,
+                                    error=error, cancelled=cancelled)
+                return complete(state, messages, spatial, temporal, started, attempt, attempt_errors, response=response)
 
         return RunnableLambda(invoke, afunc=ainvoke)
 

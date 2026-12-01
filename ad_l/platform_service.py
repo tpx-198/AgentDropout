@@ -18,7 +18,7 @@ from dotenv import dotenv_values
 from langsmith import tracing_context
 
 from ad_l.datasets import DATASETS, TRAIN_DATASETS, load_training_mix, read_examples
-from ad_l.evaluation import evaluate_examples, summarize_rows, uses_mock_models, validate_test_prompt_overlap
+from ad_l.evaluation import evaluate_examples, summarize_evaluation, summarize_rows, uses_mock_models, validate_test_prompt_overlap
 from ad_l.model_config import load_agent_config
 from ad_l.models import ModelSettings, create_model
 from ad_l.roles import PROMPTS, create_team, role_prompts_from_team
@@ -48,9 +48,10 @@ def default_config():
                         "mock_response": "[MOCK fixed response]\nThe answer is 5"} for agent in team},
             "sampling_temperature": 1.0,
             "training": {"datasets": list(TRAIN_DATASETS), "limit": 6, "steps": 3, "batch_size": 2,
-                         "lr": 0.05, "sparsity": 0.01, "prune_rate": 0.25, "node_prune_count": 0},
+                         "lr": 0.05, "sparsity": 0.01, "prune_rate": 0.25, "node_prune_count": 0,
+                         "retry_transient": True},
             "evaluation": {"datasets": list(TRAIN_DATASETS), "limit": 5, "mode": "sampled", "threshold": 0.5,
-                           "checkpoint": "", "compare": True, "node_prune_count": 0}}
+                           "checkpoint": "", "compare": True, "node_prune_count": 0, "retry_transient": True}}
 
 
 def _integer(value, low, high, label):
@@ -90,6 +91,8 @@ def validate_config(config):
             raise ValueError("至少选择一个有效数据集")
         _integer(section["limit"], 1, 1000 if name == "training" else 10000, "每类抽样题数")
         _integer(section.setdefault("node_prune_count", 0), 0, topology.workers - 1, "每轮剪除节点数")
+        if type(section.setdefault("retry_transient", True)) is not bool:
+            raise ValueError("模型请求重试开关无效")
     train = config["training"]
     _integer(train["steps"], 1, 1000, "训练步数")
     _integer(train["batch_size"], 1, 64, "批大小")
@@ -106,6 +109,27 @@ def validate_config(config):
     if not math.isfinite(config["sampling_temperature"]) or config["sampling_temperature"] <= 0:
         raise ValueError("采样温度须为有限正数")
     return config
+
+
+def _failure_message(rows):
+    if not rows or not rows[-1]["result"]["trace"]:
+        return "模型调用失败，已保留运行记录"
+    row = rows[-1]
+    call = row["result"]["trace"][-1]
+    settings = call["settings"]
+    reason = {
+        "timeout": f"请求超时（配置 {settings['timeout']:g} 秒），可在模型配置中调高超时",
+        "connection": "无法连接模型接口，请检查服务地址与网络",
+        "model_not_found": "接口找不到该模型，请核对服务地址和该密钥可用的模型 ID",
+        "authentication": "接口认证失败，请检查该节点的 API 密钥",
+        "permission": "接口拒绝访问，请检查该密钥的模型权限",
+        "rate_limit": "接口达到限流或配额，请检查服务商的额度并稍后重试",
+        "context_overflow": "输入超过模型上下文长度，请缩减提示词、讨论轮数或模型输出",
+        "invalid_request": "接口拒绝请求，请核对模型支持的生成参数",
+    }.get(call.get("error_kind"), f"模型调用失败（{call['error_type']}）")
+    retry = "。已重试一次" if call.get("retry_error_type") else ""
+    group = {"baseline": "初始拓扑组 · ", "trained": "训练后拓扑组 · "}.get(row["group"], "")
+    return f"{group}{call['node_id']} 第 {call['round']} 轮 · {row['sample_id']} · {settings['model']}。{reason}{retry}。"
 
 
 class SettingsStore:
@@ -290,8 +314,10 @@ class PlatformService:
         by_group = {name: group.calls_by_agent(team, count) for name, group in policies.items()}
         calls = {agent.node_id: sum(group[agent.node_id] for group in by_group.values()) for agent in team}
         real_calls = sum(value for node, value in calls.items() if config["models"][node]["backend"] != "mock")
+        retry = config["training" if kind == "train" else "evaluation"]["retry_transient"]
         return {"kind": kind, "selected": len(examples), "groups": len(policies), "dataset": dataset,
                 "model_calls": sum(calls.values()), "real_api_calls": real_calls, "calls_by_agent": calls,
+                "real_api_attempt_limit": real_calls * (2 if retry else 1),
                 "calls_by_group": {name: sum(group.values()) for name, group in by_group.items()},
                 "sample_ids": [example.sample_id for example in examples]}
 
@@ -402,7 +428,7 @@ class PlatformService:
             report = train_step(policy, optimizer, batch, adapters, generator, sparsity=parameters["sparsity"],
                                 temperature=config["sampling_temperature"], allow_real_api=allow_real_api,
                                 roles=config["roles"], role_prompts=config["role_prompts"],
-                                should_stop=self.cancel_event.is_set)
+                                should_stop=self.cancel_event.is_set, retry_transient=parameters["retry_transient"])
             reports.append(report)
             for episode in report["episodes"]:
                 rows.append({**episode, "group": "training", "elapsed_seconds": sum(call["elapsed_seconds"] for call in episode["result"]["trace"])})
@@ -435,7 +461,7 @@ class PlatformService:
             save_policy(directory / "checkpoint.pt", policy, metadata)
         atomic_json(directory / "details.json", {"kind": "train", "reports": reports, "rows": rows, "dataset": dataset})
         with self.lock:
-            job.update(status=status, message={"completed": "训练完成，剪枝与检查点已保存", "cancelled": "训练已取消，已保留成功步骤的检查点"}.get(status, "模型调用失败，已保留运行记录"),
+            job.update(status=status, message={"completed": "训练完成，剪枝与检查点已保存", "cancelled": "训练已取消，已保留成功步骤的检查点"}.get(status) or _failure_message(rows),
                        topology=policy.report(), pruning=pruning, node_pruning=node_pruning)
 
     def _evaluate(self, job, directory, policy, examples, team, adapters, dataset, allow_real_api):
@@ -448,9 +474,9 @@ class PlatformService:
         def progress(row):
             rows.append(row)
             with self.lock:
+                summary = summarize_evaluation(rows, diagnostics)
                 job.update(progress=len(rows), rows=[self._compact(value) for value in rows],
-                           summary={name: summarize_rows([value for value in rows if value["group"] == name], diagnostic=diagnostic)
-                                    for name, diagnostic in diagnostics.items()}, message=f"已完成 {len(rows)} / {job['total']} 次答题")
+                           summary=summary, message=f"已处理 {len(rows)} / {job['total']} 次答题")
                 self._persist(job)
             atomic_json(directory / "details.json", {"kind": "evaluate", "rows": rows, "dataset": dataset})
 
@@ -458,15 +484,24 @@ class PlatformService:
         for group, active in policies.items():
             report = evaluate_examples(active, examples, team, adapters, seed=policy.config.seed,
                 mode=options["mode"], threshold=options["threshold"], temperature=config["sampling_temperature"],
-                allow_real_api=allow_real_api, should_stop=self.cancel_event.is_set, progress=progress, group=group)
-            if report["status"] != "completed":
+                allow_real_api=allow_real_api, should_stop=self.cancel_event.is_set, progress=progress, group=group,
+                retry_transient=options["retry_transient"], continue_on_transient=True)
+            if report["status"] in {"failed", "cancelled"}:
                 status = report["status"]
                 break
+            if report["status"] == "completed_with_errors":
+                status = "completed_with_errors"
         if self.cancel_event.is_set():
             status = "cancelled"
         with self.lock:
-            job.update(status=status, message={"completed": "评测完成，结果已保存", "cancelled": "评测已取消，已保留已完成题目"}.get(status, "模型调用失败，已保留运行记录"),
-                       topology=policy.report())
+            messages = {"completed": "评测完成，结果已保存", "cancelled": "评测已取消，已保留已完成题目"}
+            if status == "completed_with_errors":
+                summaries = job["summary"].values()
+                failures = sum(summary["failures"] for summary in summaries)
+                scored = next(iter(summaries))["scored"]
+                label = "两组均完成" if len(policies) > 1 else "可计分"
+                messages[status] = f"评测已结束，{failures} 次答题遇到连接错误或超时。{label} {scored} / {len(examples)} 题。"
+            job.update(status=status, message=messages.get(status) or _failure_message(rows), topology=policy.report())
 
     @staticmethod
     def _compact(row):

@@ -285,6 +285,7 @@
 </div>
 <label>每轮剪除节点数<input id="train-node-prune" type="number" min="0" max="3" step="1" value="0"></label>
 <p class="helper">训练结束后先按边权重剪节点，再剪剩余边。每轮至少保留一个讨论节点。</p>
+<label class="checkbox-label"><input id="train-retry-transient" type="checkbox" checked>训练请求超时或连接中断时重试一次</label>
 </div>
 <div id="evaluation-fields" hidden>
 <label>评测数据集</label>
@@ -312,7 +313,9 @@
 <label>每轮额外剪除节点数<input id="eval-node-prune" type="number" min="0" max="3" step="1" value="0"></label>
 <label class="checkbox-label">
 <input id="compare" type="checkbox" checked> 使用已训练检查点时，与初始拓扑进行同题对照</label>
+<label class="checkbox-label"><input id="eval-retry-transient" type="checkbox" checked>评测请求超时或连接中断时重试一次</label>
 <p class="helper">评测冻结拓扑参数，并使用独立测试划分。相同模式、样本和种子用于对照。</p>
+<p class="helper" id="evaluation-continuation-note" hidden>单题遇到超时或连接错误时会保留记录并继续。对比准确率按两组均成功作答的题目计算。</p>
 </div>
 </div>
 </article>
