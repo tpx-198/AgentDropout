@@ -83,7 +83,7 @@
 <div>轮内协作与跨轮信息传递</div>
 </div>
 <div class="stat-card">
-<span>每题模型调用</span>
+<span>评测单题调用上限</span>
 <strong>
 <span id="stat-calls">9</span>
 <small>次</small>
@@ -100,34 +100,15 @@
 </div>
 </div>
 <div class="workspace-grid">
-<article class="card graph-card">
+<article class="card">
 <div class="card-header">
-<div>
-<span class="eyebrow">COMMUNICATION GRAPH</span>
-<h2>通信拓扑预览</h2>
+<h2>按题选图</h2>
 </div>
-<div class="graph-tools">
-<span class="badge teal" id="graph-label">全连接候选图</span>
-<select id="preview-round" aria-label="预览讨论轮次">
-</select>
-<button class="icon-button" id="refresh-preview" aria-label="刷新拓扑">↻</button>
+<div class="card-body form-stack">
+<p>每道题开始前，系统根据题目内容选择参与节点和通信路径。打开运行记录中的题目，可以查看本次选用的策略及每轮连接。</p>
+<p class="helper">没有适用的选图模型时，系统依据题目特征选择。训练时每道题还会运行一个候选图，为选图模型收集答题结果和 Token 用量。</p>
+<p class="helper" id="task-routing-unavailable" hidden>当前后端需要重启才能使用按题选图。</p>
 </div>
-</div>
-<div class="graph-stage">
-<svg id="topology-svg" viewBox="0 0 700 360" role="group" aria-label="智能体通信图">
-</svg>
-<span class="graph-caption">点击节点配置对应智能体</span>
-</div>
-<div class="graph-footer">
-<span>
-<i class="legend-line">
-</i>轮内通信</span>
-<span>
-<i class="legend-line dashed">
-</i>最终汇总</span>
-<span id="graph-edge-count" class="muted">正在构建连接…</span>
-</div>
-<p class="graph-note" id="graph-note">预览展示保留候选边对应的无环执行图，运行时按边权重采样。</p>
 </article>
 <article class="card settings-card">
 <div class="card-header">
@@ -144,22 +125,6 @@
 <label>讨论轮数<input id="rounds" type="number" min="1" max="10" value="2">
 </label>
 </div>
-<label>轮内候选拓扑<select id="topology">
-<option value="full">全连接 Full</option>
-<option value="random">随机 Random</option>
-<option value="layered">分层 Layered</option>
-<option value="chain">链式 Chain</option>
-<option value="star">星形 Star</option>
-<option value="debate">辩论式 Debate</option>
-</select>
-</label>
-<label>跨轮连接<select id="temporal">
-<option value="upper">编号递增 Upper</option>
-<option value="full">全部节点 Full</option>
-<option value="self">仅自身 Self</option>
-<option value="none">关闭 None</option>
-</select>
-</label>
 <label>初始边权重 <span class="field-value" id="weight-value">0.50</span>
 <input id="initial-weight" type="range" min="0.05" max="0.95" step="0.05" value="0.5">
 </label>
@@ -167,12 +132,6 @@
 <label>随机种子<input id="seed" type="number" value="0">
 </label>
 <label>采样温度<input id="sampling-temperature" type="number" min="0.01" step="0.1" value="1">
-</label>
-</div>
-<div class="two-columns">
-<label>随机图密度<input id="density" type="number" min="0" max="1" step="0.1" value="0.5">
-</label>
-<label>分层层数<input id="layers" type="number" min="1" max="32" value="2">
 </label>
 </div>
 </div>
@@ -183,7 +142,7 @@
 <span class="action-icon">↗</span>
 <span>
 <strong>训练通信拓扑</strong>
-<small>通过任务奖励学习边权重，按比例剪枝</small>
+<small>学习边权重和按题选图模型</small>
 </span>
 <span>→</span>
 </button>
@@ -191,7 +150,7 @@
 <span class="action-icon purple">◎</span>
 <span>
 <strong>评测协作表现</strong>
-<small>在测试集比较初始与训练后的通信图</small>
+<small>在测试集对比训练前后的按题选图表现</small>
 </span>
 <span>→</span>
 </button>
@@ -292,29 +251,18 @@
 <div id="eval-datasets" class="dataset-choices">
 </div>
 <div class="checkpoint-row">
-<label>拓扑来源<select id="checkpoint">
-<option value="">当前初始拓扑</option>
+<label>训练检查点<select id="checkpoint">
+<option value="">未训练（按题选图）</option>
 </select>
 </label>
 <button class="button small" id="apply-checkpoint">应用检查点设置</button>
 </div>
-<div class="three-columns">
 <label>每类测试题数<input id="eval-limit" type="number" min="1" max="10000" value="5">
 </label>
-<label>推理方式<select id="eval-mode">
-<option value="sampled">按权重采样</option>
-<option value="fixed">保留全部有效边</option>
-<option value="threshold">按权重阈值</option>
-</select>
-</label>
-<label>边权重阈值<input id="eval-threshold" type="number" min="0" max="1" step="0.05" value="0.5">
-</label>
-</div>
-<label>每轮额外剪除节点数<input id="eval-node-prune" type="number" min="0" max="3" step="1" value="0"></label>
 <label class="checkbox-label">
 <input id="compare" type="checkbox" checked> 使用已训练检查点时，与初始拓扑进行同题对照</label>
 <label class="checkbox-label"><input id="eval-retry-transient" type="checkbox" checked>评测请求超时或连接中断时重试一次</label>
-<p class="helper">评测冻结拓扑参数，并使用独立测试划分。相同模式、样本和种子用于对照。</p>
+<p class="helper">评测冻结拓扑参数，并使用独立测试划分。使用相同样本和种子，对照有无训练检查点的按题选图表现。</p>
 <p class="helper" id="evaluation-continuation-note" hidden>单题遇到超时或连接错误时会保留记录并继续。对比准确率按两组均成功作答的题目计算。</p>
 </div>
 </div>
@@ -327,7 +275,7 @@
 <div class="card-body">
 <div class="budget-number">
 <span>预计模型调用上限</span>
-<strong id="budget-total">54<small>次</small>
+<strong id="budget-total">108<small>次</small>
 </strong>
 </div>
 <div class="budget-details">

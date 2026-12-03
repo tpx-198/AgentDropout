@@ -9,7 +9,7 @@ from pathlib import Path
 from ad_l.models import ModelSettings, create_model
 from ad_l.model_config import create_agent_models
 from ad_l.roles import create_team, role_prompts_from_team
-from ad_l.topology import EdgePolicy, TEMPORAL_MODES, TOPOLOGIES, TopologyConfig, load_policy
+from ad_l.topology import EdgePolicy, TopologyConfig, load_policy
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -17,11 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def add_arguments(parser: argparse.ArgumentParser):
     parser.add_argument("--agents", type=int, help="Total agents including the decision-maker; default 5")
     parser.add_argument("--rounds", type=int, help="Discussion rounds; default 2")
-    parser.add_argument("--topology", choices=TOPOLOGIES, help="Candidate graph; default full")
-    parser.add_argument("--temporal", choices=TEMPORAL_MODES, help="Previous-round candidate graph; default upper")
     parser.add_argument("--initial-weight", type=float, help="Initial edge probability; default 0.5")
-    parser.add_argument("--density", type=float, help="Random candidate graph density; default 0.5")
-    parser.add_argument("--layers", type=int, help="Number of layers; default 2")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--roles", nargs="+", help="One quoted default role example per discussion agent")
     parser.add_argument("--role-prompts", type=Path, help="JSON role names and responsibilities keyed by agent ID")
@@ -33,15 +29,13 @@ def add_arguments(parser: argparse.ArgumentParser):
     parser.add_argument("--max-tokens", type=int)
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--sampling-temperature", type=float, default=1.0)
-    parser.add_argument("--node-prune-count", type=int, default=0,
-                        help="Number of discussion agents to prune per round")
     parser.add_argument("--mock-response", default="[MOCK fixed response]\nThe answer is 5")
     parser.add_argument("--plan", action="store_true", help="Print call budget without creating model clients")
 
 
 def resolve_policy(args, checkpoint: Path | None = None):
     defaults = asdict(TopologyConfig())
-    names = ("agents", "rounds", "topology", "temporal", "initial_weight", "density", "layers")
+    names = ("agents", "rounds", "initial_weight")
     metadata = {}
     if checkpoint is not None:
         policy, metadata = load_policy(checkpoint)
@@ -86,8 +80,9 @@ def adapters_from_args(args, team, agent_config=None, *, active_nodes=None):
     return {agent.node_id: adapter for agent in team}, {agent.node_id: adapter.settings for agent in team}
 
 
-def print_plan(policy, team, examples=1):
-    calls = policy.calls_by_agent(team, examples)
+def print_plan(policy, team, examples=1, *, calls=None):
+    if calls is None:
+        calls = policy.calls_by_agent(team, examples)
     return {"agents": [{"node_id": agent.node_id, "role": agent.role} for agent in team],
             "role_prompts": role_prompts_from_team(team), "topology": asdict(policy.config),
             "planned_model_calls": sum(calls.values()), "planned_model_calls_by_agent": calls}

@@ -7,6 +7,7 @@ from decimal import Decimal, DecimalException
 import torch
 
 from ad_l.roles import create_team
+from ad_l.routing import ROUTES, routing_candidate
 from ad_l.system import build_system
 from ad_l.datasets import Example, load_examples
 
@@ -71,7 +72,8 @@ def score_example(answer: str, example: Example):
 
 
 def train_step(policy, optimizer, examples, adapters, generator, *, sparsity=0.01, temperature=1.0,
-               allow_real_api=False, roles=None, role_prompts=None, should_stop=None, retry_transient=False):
+               allow_real_api=False, roles=None, role_prompts=None, should_stop=None, retry_transient=False,
+               routing_offset=None):
     if not examples or not math.isfinite(sparsity) or sparsity < 0:
         raise ValueError("Provide a nonempty batch and a finite nonnegative sparsity coefficient")
     if any(example.split != "train" for example in examples):
@@ -84,19 +86,29 @@ def train_step(policy, optimizer, examples, adapters, generator, *, sparsity=0.0
     losses, episodes = [], []
     policy.train()
     optimizer.zero_grad(set_to_none=True)
-    for example in examples:
-        sampled = policy.sample(generator, temperature=temperature)
-        graph = build_system(team, sampled.execution, adapters, allow_real_api=allow_real_api,
+    def play(example, execution, route):
+        graph = build_system(team, execution, adapters, allow_real_api=allow_real_api,
                              should_stop=should_stop, retry_transient=retry_transient)
         state = graph.invoke({"task": example.task, "answer_type": example.answer_type, "dataset": example.dataset})
         score = score_example(state["answer"], example) if state["status"] == "success" else {"prediction": None, "correct": False}
         reward = float(score["correct"])
         episodes.append({"sample_id": example.sample_id, "dataset": example.dataset, "split": example.split,
                          "answer_type": example.answer_type, "target": example.target, "reward": reward, **score,
-                         "execution": sampled.execution, "result": state})
-        if state["status"] != "success":
+                         "execution": execution, "result": state,
+                         "routing": {"route": route, "source": "training_exploration"}})
+        return reward, state["status"]
+
+    fixed = policy.sample(generator, mode="fixed").execution if routing_offset is not None else None
+    alternatives = ROUTES[1:]
+    for index, example in enumerate(examples):
+        sampled = policy.sample(generator, temperature=temperature)
+        reward, status = play(example, sampled.execution, "policy")
+        if status == "success" and fixed is not None:
+            route = alternatives[(routing_offset + index) % len(alternatives)]
+            _, status = play(example, routing_candidate(fixed, route, example.task, team), route)
+        if status != "success":
             generator.set_state(rng_before)
-            return {"status": state["status"], "episodes": episodes, "updated": False}
+            return {"status": status, "episodes": episodes, "updated": False}
         losses.append(-sampled.log_prob * reward)
     policy_loss = torch.stack(losses).mean()
     regularization = policy.sparsity_loss()

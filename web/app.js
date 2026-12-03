@@ -2,7 +2,7 @@
 
 const $ = (selector) => document.querySelector(selector);
 const names = { workspace: "实验工作台", models: "智能体与模型", experiments: "训练与评测", history: "运行记录" };
-const topologyNames = { full: "全连接", random: "随机", layered: "分层", chain: "链式", star: "星形", debate: "辩论式" };
+const routeNames = { policy: "边权采样", compact: "精简协作", chain: "链式协作", star: "星式协作" };
 const datasetNames = { gsm8k: "GSM8K", aqua: "AQuA", svamp: "SVAMP", multiarith: "MultiArith",
   aptbench_swe: "APTBench-SWE", aptbench_dr: "APTBench-DR",
   aptbench_tool: "APTBench-Tool", aptbench_math: "APTBench-Agentic Math" };
@@ -11,9 +11,9 @@ const datasetTypes = { aqua: "单选", aptbench_swe: "单选 / 文本补全", ap
 const roleNames = { "Math Solver": "数学求解", "Mathematical Analyst": "数学分析", "Programming Expert": "编程专家", Inspector: "检查员", FinalRefer: "最终汇总" };
 const statusNames = { queued: "准备中", running: "执行中", cancelling: "正在取消", completed: "已完成", completed_with_errors: "评测结束 · 有失败题目", cancelled: "已取消", failed: "失败", interrupted: "已中断", success: "完成" };
 const state = { config: null, token: "", roles: [], datasets: [], keyPresent: {}, pendingKeys: {}, clearKeys: new Set(),
-  jobs: [], checkpoints: [], kind: "train", page: "workspace", selectedJob: null, job: null, preview: null,
-  previewKey: "", nodePruningSupported: false, teamPreservingImport: false, roleExamples: null,
-  dirty: false, polling: false, previewTimer: null };
+  jobs: [], checkpoints: [], kind: "train", page: "workspace", selectedJob: null, job: null, budgetPreview: null,
+  budgetKey: "", nodePruningSupported: false, teamPreservingImport: false, taskRoutingSupported: false, roleExamples: null,
+  dirty: false, polling: false, budgetTimer: null };
 
 function jobTitle(job) {
   const time = new Date(job.created_at).toLocaleString("zh-CN", {
@@ -28,11 +28,6 @@ function escape(value) {
 
 function roleLabel(node, preset) {
   return state.config.role_prompts?.[node]?.name?.trim() || roleNames[preset];
-}
-
-function graphRoleLabel(node, preset) {
-  const characters = Array.from(roleLabel(node, preset));
-  return escape(characters.length > 10 ? `${characters.slice(0, 9).join("")}…` : characters.join(""));
 }
 
 function toast(message, error = false) {
@@ -107,12 +102,10 @@ function resizeTeam(count) {
   state.config.roles = roles;
   state.config.topology.agents = count;
   state.config.evaluation.checkpoint = "";
-  for (const section of ["training", "evaluation"]) {
-    state.config[section].node_prune_count = Math.min(state.config[section].node_prune_count ?? 0, count - 2);
-  }
+  state.config.training.node_prune_count = Math.min(state.config.training.node_prune_count ?? 0, count - 2);
   syncForms();
   dirty();
-  schedulePreview();
+  scheduleBudget();
 }
 
 function changeTeamSize(input) {
@@ -126,21 +119,19 @@ function changeTeamSize(input) {
 }
 
 const bindings = {
-  rounds: ["topology", "rounds"], topology: ["topology", "topology"], temporal: ["topology", "temporal"],
-  "initial-weight": ["topology", "initial_weight"], seed: ["topology", "seed"], density: ["topology", "density"],
-  layers: ["topology", "layers"], "train-limit": ["training", "limit"], "train-steps": ["training", "steps"],
+  rounds: ["topology", "rounds"], "initial-weight": ["topology", "initial_weight"], seed: ["topology", "seed"],
+  "train-limit": ["training", "limit"], "train-steps": ["training", "steps"],
   "batch-size": ["training", "batch_size"], "learning-rate": ["training", "lr"], sparsity: ["training", "sparsity"],
   "prune-rate": ["training", "prune_rate"], "train-node-prune": ["training", "node_prune_count"],
-  "eval-node-prune": ["evaluation", "node_prune_count"], "eval-limit": ["evaluation", "limit"],
-  "eval-mode": ["evaluation", "mode"], "eval-threshold": ["evaluation", "threshold"]
+  "eval-limit": ["evaluation", "limit"]
 };
 const retryFields = { "train-retry-transient": "training", "eval-retry-transient": "evaluation" };
 
 function syncForms() {
   for (const [id, [section, field]] of Object.entries(bindings)) $("#" + id).value = state.config[section][field] ?? 0;
   document.querySelectorAll("[data-team-size]").forEach((input) => { input.value = state.config.topology.agents; });
-  $("#train-node-prune").max = $("#eval-node-prune").max = state.config.topology.agents - 2;
-  $("#train-node-prune").disabled = $("#eval-node-prune").disabled = !state.nodePruningSupported;
+  $("#train-node-prune").max = state.config.topology.agents - 2;
+  $("#train-node-prune").disabled = !state.nodePruningSupported;
   $("#node-pruning-unavailable").hidden = state.nodePruningSupported;
   $("#role-config-unavailable").hidden = Boolean(state.roleExamples);
   $("#sampling-temperature").value = state.config.sampling_temperature;
@@ -150,10 +141,6 @@ function syncForms() {
     $("#" + id).checked = enabled === true;
     $("#" + id).disabled = enabled === undefined;
   }
-  const roundSelect = $("#preview-round");
-  const previousRound = Number(roundSelect.value || 0);
-  roundSelect.innerHTML = Array.from({ length: state.config.topology.rounds }, (_, index) => `<option value="${index}">第 ${index + 1} 轮</option>`).join("");
-  roundSelect.value = Math.min(previousRound, state.config.topology.rounds - 1);
   renderDatasetChoices();
   renderCheckpoints();
   renderModels();
@@ -179,7 +166,7 @@ function updateNumbers() {
   const config = state.config;
   const workers = config.topology.agents - 1;
   const rounds = config.topology.rounds;
-  const evalCalls = state.previewKey === topologyPreviewKey(config) ? state.preview?.calls_by_agent : null;
+  const evalCalls = state.budgetKey === budgetKey(config) ? state.budgetPreview?.calls_by_agent : null;
   const fullCalls = Object.fromEntries(Object.keys(config.models).map((node) => [node, node === "final" ? 1 : rounds]));
   const currentCalls = evalCalls ?? fullCalls;
   const currentTotal = Object.values(currentCalls).reduce((sum, count) => sum + count, 0);
@@ -191,18 +178,14 @@ function updateNumbers() {
     ? `${workers} 个讨论节点 × ${rounds} 轮 + 1` : `${currentTotal - 1} 次讨论 + 1 次汇总`;
   $("#nav-agent-count").textContent = config.topology.agents;
   $("#weight-value").textContent = Number(config.topology.initial_weight).toFixed(2);
-  $("#graph-label").textContent = `${topologyNames[config.topology.topology]}候选图`;
-  $("#density").disabled = config.topology.topology !== "random";
-  $("#layers").disabled = config.topology.topology !== "layered";
-  $("#eval-threshold").disabled = config.evaluation.mode !== "threshold";
   const training = state.kind === "train";
   const compare = !training && config.evaluation.checkpoint && config.evaluation.compare;
   const examplesPerGroup = training ? config.training.steps * config.training.batch_size
     : config.evaluation.limit * config.evaluation.datasets.length;
-  const examples = examplesPerGroup * (compare ? 2 : 1);
+  const examples = examplesPerGroup * (training || compare ? 2 : 1);
   const callsPerQuestion = training ? fullCalls : currentCalls;
   const budget = Object.entries(config.models).reduce((sum, [node, spec]) => {
-    const calls = callsPerQuestion[node] + (compare ? fullCalls[node] : 0);
+    const calls = callsPerQuestion[node] + (training || compare ? fullCalls[node] : 0);
     sum.total += calls;
     if (spec.backend !== "mock") sum.real += calls;
     return sum;
@@ -218,7 +201,8 @@ function updateNumbers() {
   $("#real-consent").hidden = budget.real === 0;
   $("#budget-note").textContent = budget.real ? `${retry ? "真实 API 调用上限含每次最多一次重试。" : "真实请求使用已保存的 API 配置。"}取消任务将在当前请求结束后生效。` : "模拟回答用于验证流程，结果标记为模拟诊断。";
   const active = state.jobs.some((job) => ["queued", "running", "cancelling"].includes(job.status));
-  $("#start-job").disabled = active;
+  $("#start-job").disabled = active || !state.taskRoutingSupported;
+  $("#check-plan").disabled = !state.taskRoutingSupported;
   $("#start-job").textContent = active ? "任务执行中…" : state.kind === "train" ? "开始拓扑训练 ↗" : "开始测试集评测 ↗";
 }
 
@@ -249,7 +233,7 @@ function renderCheckpoints() {
   const select = $("#checkpoint");
   const signature = JSON.stringify(state.checkpoints);
   if (select.dataset.options !== signature) {
-    select.innerHTML = '<option value="">当前初始拓扑</option>' + state.checkpoints.map((item) => {
+    select.innerHTML = '<option value="">未训练（按题选图）</option>' + state.checkpoints.map((item) => {
       const job = state.jobs.find((value) => item.id === `job:${value.id}`);
       const label = job ? `${jobTitle(job)} · ${job.progress} 步` : item.label;
       return `<option value="${escape(item.id)}">${escape(label)}</option>`;
@@ -257,65 +241,30 @@ function renderCheckpoints() {
     select.dataset.options = signature;
   }
   select.value = state.config.evaluation.checkpoint;
+  if (state.job) updateCheckpointDownload(state.job);
 }
 
-function topologyPreviewKey(config) {
-  return JSON.stringify([config.topology, config.roles, config.evaluation.checkpoint, config.evaluation.node_prune_count ?? 0]);
+function budgetKey(config) {
+  return JSON.stringify([config.topology, config.roles, config.evaluation.checkpoint]);
 }
 
-function schedulePreview() {
-  clearTimeout(state.previewTimer);
-  state.previewTimer = setTimeout(refreshPreview, 400);
+function scheduleBudget() {
+  clearTimeout(state.budgetTimer);
+  state.budgetTimer = setTimeout(refreshBudget, 400);
 }
 
-async function refreshPreview() {
+async function refreshBudget() {
+  if (!state.taskRoutingSupported) return;
+  const signature = budgetKey(state.config);
   try {
-    const signature = topologyPreviewKey(state.config);
-    const preview = await api("/api/preview", { config: state.config });
-    if (signature !== topologyPreviewKey(state.config)) return;
-    state.preview = preview;
-    state.previewKey = signature;
-    renderGraph();
+    const budget = await api("/api/evaluation-budget", { config: state.config });
+    if (signature !== budgetKey(state.config)) return;
+    state.budgetPreview = budget;
+    state.budgetKey = signature;
     updateNumbers();
-  } catch (error) {
-    $("#graph-note").textContent = error.message;
+  } catch (_) {
+    // Submission validates the selected checkpoint and reports any mismatch.
   }
-}
-
-function renderGraph() {
-  if (!state.preview || state.previewKey !== topologyPreviewKey(state.config)) return;
-  const count = state.config.topology.agents - 1;
-  const round = Math.min(Number($("#preview-round").value || 0), state.preview.execution.rounds.length - 1);
-  const graph = state.preview.execution.rounds[round];
-  const active = new Set(graph.active ?? Array.from({ length: count }, (_, index) => index));
-  const positions = Array.from({ length: count }, (_, index) => {
-    const angle = count === 1 ? 0 : -Math.PI / 2 + index * Math.PI * 2 / count;
-    return { x: 255 + (count === 1 ? 0 : 148 * Math.cos(angle)), y: 182 + (count === 1 ? 0 : 108 * Math.sin(angle)) };
-  });
-  const final = { x: 585, y: 182 };
-  function edge(source, target, weight, summary) {
-    const dx = target.x - source.x;
-    const dy = target.y - source.y;
-    const distance = Math.hypot(dx, dy);
-    const from = { x: source.x + dx / distance * 31, y: source.y + dy / distance * 31 };
-    const to = { x: target.x - dx / distance * 36, y: target.y - dy / distance * 36 };
-    const midX = (from.x + to.x) / 2;
-    const midY = (from.y + to.y) / 2;
-    return `<line x1="${from.x}" y1="${from.y}" x2="${to.x}" y2="${to.y}" stroke="${summary ? "#9daeb1" : "#248b76"}" stroke-width="1.25" opacity="${summary ? .5 : .2 + weight * .65}" ${summary ? 'stroke-dasharray="4 5"' : ""} marker-end="url(#${summary ? "arrow-summary" : "arrow"})"/>${!summary && count <= 6 ? `<rect x="${midX - 13}" y="${midY - 7}" width="26" height="13" rx="3" fill="white"/><text x="${midX}" y="${midY + 3}" text-anchor="middle" fill="#73a491" font-size="9">${weight.toFixed(2)}</text>` : ""}`;
-  }
-  let markup = '<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6" fill="none" stroke="#248b76"/></marker><marker id="arrow-summary" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6" fill="none" stroke="#9daeb1"/></marker></defs>';
-  for (const [source, target] of graph.spatial) markup += edge(positions[source], positions[target], state.preview.weights.spatial[round][source][target], false);
-  if (round === state.preview.execution.rounds.length - 1) {
-    for (const index of state.preview.execution.summary) markup += edge(positions[index], final, state.preview.weights.summary[index], true);
-  }
-  positions.forEach((point, index) => {
-    const role = state.config.roles[index];
-    markup += `<g class="graph-node${active.has(index) ? "" : " graph-node-pruned"}" data-graph-node="agent_${index + 1}" tabindex="0" role="button" aria-label="配置 agent_${index + 1}${active.has(index) ? "" : "（本轮已剪除）"}"><circle cx="${point.x}" cy="${point.y}" r="29" fill="#f0f8f4" stroke="#c8dfd4"/><text x="${point.x}" y="${point.y + 5}" text-anchor="middle" fill="#33876b" font-size="13" font-weight="600">A${index + 1}</text><rect x="${point.x - 43}" y="${point.y + 34}" width="86" height="34" rx="4" fill="white" opacity=".9"/><text x="${point.x}" y="${point.y + 46}" text-anchor="middle" fill="#527267" font-size="10">${graphRoleLabel(`agent_${index + 1}`, role)}</text><text x="${point.x}" y="${point.y + 59}" text-anchor="middle" fill="#a2b0b4" font-size="8">${active.has(index) ? `agent_${index + 1}` : "本轮已剪除"}</text></g>`;
-  });
-  markup += `<g class="graph-node" data-graph-node="final" tabindex="0" role="button" aria-label="配置最终汇总者"><rect x="${final.x - 36}" y="${final.y - 32}" width="72" height="64" rx="16" fill="#f0edf8" stroke="#dcd5eb"/><text x="${final.x}" y="${final.y + 7}" text-anchor="middle" font-size="24" fill="#8d76b4">Σ</text><text x="${final.x}" y="${final.y + 52}" text-anchor="middle" font-size="11" fill="#73638b">${graphRoleLabel("final", "FinalRefer")}</text><text x="${final.x}" y="${final.y + 66}" text-anchor="middle" font-size="8" fill="#a5a0b4">FinalRefer</text></g>`;
-  $("#topology-svg").innerHTML = markup;
-  $("#graph-edge-count").textContent = `${active.size} 个讨论节点 · ${graph.spatial.length} 条轮内边 · ${graph.temporal.length} 条跨轮边`;
-  $("#graph-note").textContent = state.config.evaluation.checkpoint ? "当前展示所选检查点保留的通信边，边上数字为已学习的权重。" : "预览展示保留候选边对应的无环执行图。实际运行按权重采样，跨轮边读取上一轮回答。";
 }
 
 async function saveSettings(silent = false) {
@@ -372,6 +321,12 @@ function metricCards(summary, labelPrefix = "") {
     .map(([label, value]) => `<div class="result-stat"><span>${label}</span><strong>${value}</strong></div>`).join("");
 }
 
+function updateCheckpointDownload(job) {
+  const button = $("#download-checkpoint");
+  button.hidden = !state.checkpoints.some((checkpoint) => checkpoint.id === `job:${job.id}`);
+  button.href = `/api/jobs/${job.id}/checkpoint`;
+}
+
 function renderJob() {
   const job = state.job;
   $("#job-panel").hidden = !job;
@@ -386,8 +341,7 @@ function renderJob() {
   $("#cancel-job").hidden = !["queued", "running", "cancelling"].includes(job.status);
   $("#cancel-job").disabled = job.status === "cancelling";
   $("#download-result").href = `/api/jobs/${job.id}/export`;
-  $("#download-checkpoint").hidden = job.kind !== "train" || !job.completed_steps;
-  $("#download-checkpoint").href = `/api/jobs/${job.id}/checkpoint`;
+  updateCheckpointDownload(job);
   const groups = job.kind === "train" ? { training: job.summary } : job.summary;
   const summary = { ...(groups.trained || groups.current || groups.training || groups.baseline || {}) };
   const paired = Boolean(groups.baseline && groups.trained);
@@ -451,13 +405,25 @@ function renderAttemptErrors(call) {
   }).join("");
 }
 
+function renderRouting(row) {
+  if (!row.routing || !row.execution) return "";
+  const { route, source } = row.routing;
+  const sourceLabel = { learned: "学习模型", task_rules: "题目规则", training_exploration: "训练采样" }[source];
+  const node = (index) => `agent_${index + 1}`;
+  const edges = (pairs) => pairs.map(([from, to]) => `${node(from)} → ${node(to)}`).join("，") || "无";
+  const rounds = row.execution.rounds.map((round, index) =>
+    `第 ${index + 1} 轮\n参与节点 ${round.active.map(node).join("，")}\n轮内 ${edges(round.spatial)}\n跨轮 ${edges(round.temporal)}`);
+  const summary = row.execution.summary.map((index) => `${node(index)} → final`).join("，") || "无";
+  return `<details><summary>实际通信图 · ${escape(routeNames[route] ?? route)} · ${escape(sourceLabel ?? source)}</summary><pre>${escape([...rounds, `汇总 ${summary}`].join("\n\n"))}</pre></details>`;
+}
+
 async function showRow(index) {
   try {
     const result = await api(`/api/jobs/${state.selectedJob}/export`);
     const row = result.details.rows?.[index];
     if (!row) throw new Error("该记录仍在写入，请稍后查看");
     $("#detail-title").textContent = row.sample_id;
-    $("#detail-content").innerHTML = `<h3>题目</h3><pre>${escape(row.result.task)}</pre><h3>最终回答 · 标准答案 ${escape(row.target)}</h3><pre>${escape(row.result.answer || "任务尚未生成最终回答")}</pre><h3>通信与模型调用</h3>${row.result.trace.map((call) => `<details><summary>第 ${call.round} 轮 · ${escape(call.node_id)} · ${escape(call.role)}${call.error_type ? ` · ${escape(call.error_type)}` : ""}${call.retry_error_type ? " · 重试 1 次" : ""}</summary><p>轮内可见 ${escape(Object.keys(call.spatial).join(", ") || "无")} · 跨轮可见 ${escape(Object.keys(call.temporal).join(", ") || "无")}</p>${renderAttemptErrors(call)}<pre>${escape(call.output ?? "调用失败")}</pre><details><summary>查看发送的完整消息</summary><pre>${escape(call.messages.map((message) => `${message.role.toUpperCase()}\n${message.content}`).join("\n\n"))}</pre></details></details>`).join("")}`;
+    $("#detail-content").innerHTML = `<h3>题目</h3><pre>${escape(row.result.task)}</pre>${renderRouting(row)}<h3>最终回答 · 标准答案 ${escape(row.target)}</h3><pre>${escape(row.result.answer || "任务尚未生成最终回答")}</pre><h3>通信与模型调用</h3>${row.result.trace.map((call) => `<details><summary>第 ${call.round} 轮 · ${escape(call.node_id)} · ${escape(call.role)}${call.error_type ? ` · ${escape(call.error_type)}` : ""}${call.retry_error_type ? " · 重试 1 次" : ""}</summary><p>轮内可见 ${escape(Object.keys(call.spatial).join(", ") || "无")} · 跨轮可见 ${escape(Object.keys(call.temporal).join(", ") || "无")}</p>${renderAttemptErrors(call)}<pre>${escape(call.output ?? "调用失败")}</pre><details><summary>查看发送的完整消息</summary><pre>${escape(call.messages.map((message) => `${message.role.toUpperCase()}\n${message.content}`).join("\n\n"))}</pre></details></details>`).join("")}`;
     $("#detail-dialog").showModal();
   } catch (error) { toast(error.message, true); }
 }
@@ -504,10 +470,9 @@ function bindEvents() {
       state.config[section][field] = event.target.tagName === "SELECT" ? event.target.value : Number(event.target.value);
       if (section === "topology") {
         state.config.evaluation.checkpoint = "";
-        if (field === "rounds" && Number.isInteger(state.config.topology.rounds) && state.config.topology.rounds > 0 && state.config.topology.rounds <= 10) syncForms();
-        schedulePreview();
+        renderCheckpoints();
+        scheduleBudget();
       }
-      if (id === "eval-node-prune") schedulePreview();
       dirty();
     });
   }
@@ -516,21 +481,7 @@ function bindEvents() {
   for (const [id, section] of Object.entries(retryFields)) {
     $("#" + id).addEventListener("change", (event) => { state.config[section].retry_transient = event.target.checked; dirty(); });
   }
-  $("#checkpoint").addEventListener("change", (event) => { state.config.evaluation.checkpoint = event.target.value; dirty(); schedulePreview(); });
-  $("#preview-round").addEventListener("change", renderGraph);
-  $("#refresh-preview").addEventListener("click", refreshPreview);
-  $("#topology-svg").addEventListener("click", (event) => {
-    const node = event.target.closest("[data-graph-node]");
-    if (!node) return;
-    go("models"); renderModels(node.dataset.graphNode);
-    $("#model-" + node.dataset.graphNode).scrollIntoView({ behavior: "smooth", block: "center" });
-  });
-  $("#topology-svg").addEventListener("keydown", (event) => {
-    if ((event.key === "Enter" || event.key === " ") && event.target.closest("[data-graph-node]")) {
-      event.preventDefault();
-      event.target.closest("[data-graph-node]").dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    }
-  });
+  $("#checkpoint").addEventListener("change", (event) => { state.config.evaluation.checkpoint = event.target.value; dirty(); scheduleBudget(); });
   document.addEventListener("change", (event) => {
     const input = event.target.closest("[data-dataset]");
     if (!input) return;
@@ -551,7 +502,6 @@ function bindEvents() {
       if (roleField === "name") {
         const preset = node === "final" ? "FinalRefer" : state.config.roles[Number(node.split("_")[1]) - 1];
         $(`#model-${node} h2`).textContent = roleLabel(node, preset);
-        renderGraph();
       }
       dirty();
       return;
@@ -566,7 +516,7 @@ function bindEvents() {
       state.config.roles[Number(node.split("_")[1]) - 1] = input.value;
       renderModels();
       $(`[data-node="${node}"][data-model-field="role"]`).focus();
-      schedulePreview();
+      scheduleBudget();
     }
     else if (["temperature", "max_tokens", "timeout"].includes(field)) spec[field] = input.value === "" ? null : Number(input.value);
     else if (field === "base_url") spec[field] = input.value.trim() || null;
@@ -596,7 +546,7 @@ function bindEvents() {
       const result = await api("/api/import-config", {});
       state.config = result.config; state.keyPresent = result.key_present; state.pendingKeys = {}; state.clearKeys.clear();
       state.dirty = false; $("#dirty-status").textContent = "配置已同步";
-      syncForms(); schedulePreview(); toast("已导入项目中的模型配置及本地密钥");
+      syncForms(); scheduleBudget(); toast("已导入项目中的模型配置及本地密钥");
     } catch (error) { toast(error.message, true); }
   });
   $("#apply-checkpoint").addEventListener("click", async () => {
@@ -608,7 +558,7 @@ function bindEvents() {
       state.config.topology = values.topology; state.config.roles = values.roles;
       state.config.role_prompts = values.role_prompts ?? {};
       state.config.evaluation.checkpoint = identity;
-      syncForms(); schedulePreview(); dirty(); toast("已应用检查点的团队、角色与拓扑参数");
+      syncForms(); scheduleBudget(); dirty(); toast("已应用检查点的团队、角色与拓扑参数");
     } catch (error) { toast(error.message, true); }
   });
   $("#start-job").addEventListener("click", startJob);
@@ -640,10 +590,12 @@ async function bootstrap() {
     $("#evaluation-continuation-note").hidden = result.evaluation_continues_on_transient !== true;
     state.nodePruningSupported = result.node_pruning === true;
     state.teamPreservingImport = result.team_preserving_import === true;
+    state.taskRoutingSupported = result.task_routing === true;
+    $("#task-routing-unavailable").hidden = state.taskRoutingSupported;
     state.roleExamples = result.role_examples ?? null;
     state.config = result.config; state.token = result.token; state.roles = result.roles;
     state.datasets = result.datasets; state.keyPresent = result.key_present; state.jobs = result.jobs; state.checkpoints = result.checkpoints;
-    bindEvents(); syncForms(); setKind(state.kind); renderDatasetTable(); renderHistory(); await refreshPreview();
+    bindEvents(); syncForms(); setKind(state.kind); renderDatasetTable(); renderHistory(); await refreshBudget();
     $("#connection-status").textContent = "本地引擎已连接";
     const active = state.jobs.find((job) => ["queued", "running", "cancelling"].includes(job.status));
     if (active) { state.selectedJob = active.id; state.job = await api(`/api/jobs/${active.id}`); renderJob(); }

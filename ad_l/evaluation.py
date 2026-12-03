@@ -7,6 +7,7 @@ import torch
 
 from ad_l.models import TRANSIENT_MODEL_ERRORS
 from ad_l.roles import PROMPTS
+from ad_l.routing import select_topology
 from ad_l.system import build_system
 from ad_l.training import score_example
 
@@ -70,7 +71,7 @@ def uses_mock_models(policy, team, adapters):
                for node, count in policy.calls_by_agent(team).items())
 
 
-def evaluate_examples(policy, examples, team, adapters, *, seed=0, mode="sampled", threshold=0.5,
+def evaluate_examples(policy, examples, team, adapters, *, seed=0, router=None,
                       temperature=1.0, allow_real_api=False, should_stop=None, progress=None, group="current",
                       retry_transient=False, continue_on_transient=False):
     policy.eval()
@@ -84,8 +85,9 @@ def evaluate_examples(policy, examples, team, adapters, *, seed=0, mode="sampled
             break
         started = perf_counter()
         with torch.no_grad():
-            sampled = policy.sample(generator, mode=mode, threshold=threshold, temperature=temperature)
-        graph = build_system(team, sampled.execution, adapters, allow_real_api=allow_real_api,
+            execution, routing = select_topology(policy, example.task, team, generator,
+                                                 answer_type=example.answer_type, temperature=temperature, router=router)
+        graph = build_system(team, execution, adapters, allow_real_api=allow_real_api,
                              should_stop=should_stop, retry_transient=retry_transient)
         state = graph.invoke({"task": example.task, "answer_type": example.answer_type, "dataset": example.dataset})
         if state["status"] == "cancelled" and not state["trace"]:
@@ -96,7 +98,7 @@ def evaluate_examples(policy, examples, team, adapters, *, seed=0, mode="sampled
         else:
             score = {"prediction": None, "correct": False}
         row = {"sample_id": example.sample_id, "dataset": example.dataset, "split": example.split,
-               "target": example.target, "group": group, **score, "execution": sampled.execution,
+               "target": example.target, "group": group, **score, "execution": execution, "routing": routing,
                "result": state, "elapsed_seconds": perf_counter() - started}
         rows.append(row)
         if progress is not None:

@@ -22,6 +22,7 @@ from ad_l.evaluation import evaluate_examples, summarize_evaluation, summarize_r
 from ad_l.model_config import load_agent_config
 from ad_l.models import ModelSettings, create_model
 from ad_l.roles import PROMPTS, create_team, role_prompts_from_team
+from ad_l.routing import compatible_router, fit_router, routing_profile
 from ad_l.topology import EdgePolicy, TopologyConfig, load_policy, save_policy
 from ad_l.training import train_step
 
@@ -40,9 +41,13 @@ def atomic_json(path: Path, value):
             temporary.unlink(missing_ok=True)
 
 
+def team_settings(topology):
+    return {field: getattr(topology, field) for field in ("agents", "rounds", "initial_weight", "seed")}
+
+
 def default_config():
     team = create_team()
-    return {"topology": asdict(TopologyConfig()), "roles": [agent.role for agent in team[:-1]], "role_prompts": {},
+    return {"topology": team_settings(TopologyConfig()), "roles": [agent.role for agent in team[:-1]], "role_prompts": {},
             "models": {agent.node_id: {"backend": "mock", "model": "local-fixed-response", "base_url": None,
                         "temperature": None, "max_tokens": None, "timeout": 60.0,
                         "mock_response": "[MOCK fixed response]\nThe answer is 5"} for agent in team},
@@ -50,8 +55,8 @@ def default_config():
             "training": {"datasets": list(TRAIN_DATASETS), "limit": 6, "steps": 3, "batch_size": 2,
                          "lr": 0.05, "sparsity": 0.01, "prune_rate": 0.25, "node_prune_count": 0,
                          "retry_transient": True},
-            "evaluation": {"datasets": list(TRAIN_DATASETS), "limit": 5, "mode": "sampled", "threshold": 0.5,
-                           "checkpoint": "", "compare": True, "node_prune_count": 0, "retry_transient": True}}
+            "evaluation": {"datasets": list(TRAIN_DATASETS), "limit": 5,
+                           "checkpoint": "", "compare": True, "retry_transient": True}}
 
 
 def _integer(value, low, high, label):
@@ -61,7 +66,9 @@ def _integer(value, low, high, label):
 
 def validate_config(config):
     config = copy.deepcopy(config)
-    topology = TopologyConfig(**config["topology"])
+    topology = TopologyConfig(**{name: value for name, value in config["topology"].items()
+                                 if name not in {"topology", "temporal", "density", "layers"}})
+    config["topology"] = team_settings(topology)
     _integer(topology.agents, 2, 32, "智能体数量")
     _integer(topology.rounds, 1, 10, "讨论轮数")
     _integer(topology.seed, -2147483648, 2147483647, "随机种子")
@@ -90,20 +97,20 @@ def validate_config(config):
         if not isinstance(datasets, list) or not datasets or len(set(datasets)) != len(datasets) or set(datasets) - set(supported):
             raise ValueError("至少选择一个有效数据集")
         _integer(section["limit"], 1, 1000 if name == "training" else 10000, "每类抽样题数")
-        _integer(section.setdefault("node_prune_count", 0), 0, topology.workers - 1, "每轮剪除节点数")
         if type(section.setdefault("retry_transient", True)) is not bool:
             raise ValueError("模型请求重试开关无效")
     train = config["training"]
+    _integer(train.setdefault("node_prune_count", 0), 0, topology.workers - 1, "每轮剪除节点数")
     _integer(train["steps"], 1, 1000, "训练步数")
     _integer(train["batch_size"], 1, 64, "批大小")
     if not math.isfinite(train["lr"]) or train["lr"] <= 0:
         raise ValueError("学习率须为有限正数")
     if not math.isfinite(train["sparsity"]) or train["sparsity"] < 0 or not 0 <= train["prune_rate"] <= 1:
         raise ValueError("正则系数或剪枝比例无效")
-    if config["evaluation"]["mode"] not in {"sampled", "fixed", "threshold"}:
-        raise ValueError("评测推理模式无效")
-    if not 0 <= config["evaluation"]["threshold"] <= 1 or type(config["evaluation"]["compare"]) is not bool:
-        raise ValueError("评测阈值或对照设置无效")
+    for legacy in ("mode", "threshold", "node_prune_count"):
+        config["evaluation"].pop(legacy, None)
+    if type(config["evaluation"]["compare"]) is not bool:
+        raise ValueError("评测对照设置无效")
     if not isinstance(config["evaluation"]["checkpoint"], str):
         raise ValueError("检查点选择无效")
     if not math.isfinite(config["sampling_temperature"]) or config["sampling_temperature"] <= 0:
@@ -255,12 +262,10 @@ class PlatformService:
             roles = metadata.get("roles")
             if roles is None:
                 roles = [agent.role for agent in create_team(policy.config.agents)[:-1]]
-            if policy.config != topology or roles != config["roles"]:
+            if team_settings(policy.config) != config["topology"] or roles != config["roles"]:
                 raise ValueError("当前团队拓扑或角色示例与检查点不一致，请先应用检查点设置")
         else:
             policy = EdgePolicy(topology)
-        if kind == "evaluate":
-            policy.prune_nodes(config["evaluation"]["node_prune_count"])
         return policy
 
     def _evaluation_policies(self, config, policy):
@@ -272,16 +277,14 @@ class PlatformService:
     def checkpoint_settings(self, identity):
         policy, metadata = load_policy(self._checkpoint(identity))
         team = create_team(policy.config.agents, metadata.get("roles"), role_prompts=metadata.get("role_prompts"))
-        return {"topology": asdict(policy.config), "roles": [agent.role for agent in team[:-1]],
+        return {"topology": team_settings(policy.config), "roles": [agent.role for agent in team[:-1]],
                 "role_prompts": role_prompts_from_team(team)}
 
-    def preview(self, config):
+    def evaluation_budget(self, config):
         config = validate_config(config)
         policy = self._policy(config, "evaluate")
         team = create_team(policy.config.agents, config["roles"])
-        with torch.no_grad():
-            sampled = policy.sample(torch.Generator().manual_seed(policy.config.seed), mode="fixed")
-        return {**policy.report(), "execution": sampled.execution, "calls_by_agent": policy.calls_by_agent(team)}
+        return {"calls_by_agent": policy.calls_by_agent(team)}
 
     def _examples(self, config, kind):
         section = config["training" if kind == "train" else "evaluation"]
@@ -309,7 +312,7 @@ class PlatformService:
         policy = self._policy(config, kind)
         examples, dataset = self._examples(config, kind)
         policies = {"training": policy} if kind == "train" else self._evaluation_policies(config, policy)
-        count = config["training"]["steps"] * config["training"]["batch_size"] if kind == "train" else len(examples)
+        count = 2 * config["training"]["steps"] * config["training"]["batch_size"] if kind == "train" else len(examples)
         team = create_team(policy.config.agents, config["roles"])
         by_group = {name: group.calls_by_agent(team, count) for name, group in policies.items()}
         calls = {agent.node_id: sum(group[agent.node_id] for group in by_group.values()) for agent in team}
@@ -419,6 +422,9 @@ class PlatformService:
         optimizer = torch.optim.Adam(policy.parameters(), lr=parameters["lr"])
         generator = torch.Generator().manual_seed(policy.config.seed)
         reports, rows = [], []
+        settings = {node: asdict(adapter.settings) for node, adapter in adapters.items()}
+        profile = routing_profile(team, settings)
+        router = None
         status = "completed"
         for step in range(parameters["steps"]):
             if self.cancel_event.is_set():
@@ -428,8 +434,11 @@ class PlatformService:
             report = train_step(policy, optimizer, batch, adapters, generator, sparsity=parameters["sparsity"],
                                 temperature=config["sampling_temperature"], allow_real_api=allow_real_api,
                                 roles=config["roles"], role_prompts=config["role_prompts"],
-                                should_stop=self.cancel_event.is_set, retry_transient=parameters["retry_transient"])
+                                should_stop=self.cancel_event.is_set, retry_transient=parameters["retry_transient"],
+                                routing_offset=step * parameters["batch_size"])
             reports.append(report)
+            if report["status"] == "success":
+                router = fit_router(reports, profile)
             for episode in report["episodes"]:
                 rows.append({**episode, "group": "training", "elapsed_seconds": sum(call["elapsed_seconds"] for call in episode["result"]["trace"])})
             with self.lock:
@@ -443,7 +452,7 @@ class PlatformService:
                 self._persist(job)
             metadata = {"status": report["status"], "roles": config["roles"], "dataset": dataset,
                         "role_prompts": config["role_prompts"],
-                        "history": reports, "settings": {node: asdict(adapter.settings) for node, adapter in adapters.items()},
+                        "history": reports, "settings": settings, "task_router": router,
                         "hyperparameters": parameters, "metrics_kind": "mock_diagnostic" if diagnostic else "model_training",
                         "prompt_source": PROMPTS["source"], "completed_steps": job["completed_steps"]}
             save_policy(directory / "checkpoint.pt", policy, metadata)
@@ -483,7 +492,7 @@ class PlatformService:
         status = "completed"
         for group, active in policies.items():
             report = evaluate_examples(active, examples, team, adapters, seed=policy.config.seed,
-                mode=options["mode"], threshold=options["threshold"], temperature=config["sampling_temperature"],
+                router=compatible_router(active, team, config["models"]), temperature=config["sampling_temperature"],
                 allow_real_api=allow_real_api, should_stop=self.cancel_event.is_set, progress=progress, group=group,
                 retry_transient=options["retry_transient"], continue_on_transient=True)
             if report["status"] in {"failed", "cancelled"}:

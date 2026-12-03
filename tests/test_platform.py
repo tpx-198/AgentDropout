@@ -75,7 +75,7 @@ class PlatformTests(unittest.TestCase):
         result = self.service.public_job(job['id'])
         self.assertEqual(result['status'], 'completed', result['message'])
         self.assertEqual(result['completed_steps'], 2)
-        self.assertEqual(result['summary']['model_calls'], 36)
+        self.assertEqual(result['summary']['model_calls'], 60)
         self.assertIsNone(result['summary']['accuracy'])
         self.assertEqual(result['summary']['real_api_calls'], 0)
         self.assertTrue(all(row['group'] == 'training' for row in result['rows']))
@@ -96,6 +96,54 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(baseline, trained)
         self.assertTrue(all(row['split'] == 'test' for row in rows))
         self.assertEqual(result['summary']['trained']['attempted'], 8)
+
+    def test_task_routing_trains_from_paired_rollouts_and_is_used_with_matching_models(self):
+        self.config['topology'].update(topology='chain', temporal='none', density=0.1, layers=4)
+        self.config['evaluation'].update(datasets=['gsm8k'], limit=2, mode='fixed', threshold=0.99)
+        self.config['training'].update(datasets=['gsm8k'], steps=2, batch_size=2)
+        self.config['models'] = {node: {**spec, 'backend': 'openai', 'model': 'routing-stub'}
+                                 for node, spec in self.config['models'].items()}
+        keys = dict.fromkeys(self.config['models'], 'test-key')
+        self.config = self.service.store.save(self.config, keys)['config']
+        self.assertNotIn('topology', self.config['topology'])
+        self.assertNotIn('temporal', self.config['topology'])
+        self.assertNotIn('mode', self.config['evaluation'])
+
+        def factory(settings, **kwargs):
+            return ModelAdapter(FakeListChatModel(responses=['The answer is 5']), settings)
+
+        def invoke(adapter, messages):
+            return AIMessage(content='The answer is 5',
+                             usage_metadata={'input_tokens': 3, 'output_tokens': 1, 'total_tokens': 4})
+
+        with patch('ad_l.platform_service.create_model', side_effect=factory), \
+                patch.object(ModelAdapter, 'invoke', autospec=True, side_effect=invoke):
+            training = self.service.submit('train', self.config, allow_real_api=True)
+            self.wait_for_idle()
+            identity = f"job:{training['id']}"
+            _, metadata = load_policy(self.service._checkpoint(identity))
+            self.assertEqual(metadata['task_router']['models']['policy']['samples'], 4)
+            self.assertEqual(metadata['task_router']['models']['compact']['samples'], 2)
+            self.assertIsNotNone(metadata['task_router']['models']['compact']['cost'])
+            for step in metadata['history']:
+                for first, second in zip(step['episodes'][::2], step['episodes'][1::2]):
+                    self.assertEqual(first['sample_id'], second['sample_id'])
+                    self.assertNotEqual(first['routing']['route'], second['routing']['route'])
+
+            self.config['evaluation']['checkpoint'] = identity
+            evaluation = self.service.submit('evaluate', self.config, allow_real_api=True)
+            self.wait_for_idle()
+            rows = self.service.export(evaluation['id'])['details']['rows']
+            self.assertEqual([row['routing']['source'] for row in rows], ['task_rules'] * 2 + ['learned'] * 2)
+            for row in rows:
+                expected = 1 + sum(len(round_graph['active']) for round_graph in row['execution']['rounds'])
+                self.assertEqual(row['result']['real_api_calls'], expected)
+
+            self.config['models']['agent_1']['model'] = 'different-stub'
+            evaluation = self.service.submit('evaluate', self.config, allow_real_api=True)
+            self.wait_for_idle()
+            rows = self.service.export(evaluation['id'])['details']['rows']
+            self.assertTrue(all(row['routing']['source'] == 'task_rules' for row in rows))
 
     def test_paired_evaluation_continues_after_transport_errors_and_scores_matched_samples(self):
         self.config['training'].update(datasets=['gsm8k'], steps=1, batch_size=1)
@@ -221,7 +269,7 @@ class PlatformTests(unittest.TestCase):
                    'final': {'name': '结论编辑', 'instructions': 'Report the best-supported conclusion.'}}
         self.config['role_prompts'] = prompts
         self.config['training'].update(datasets=['gsm8k'], steps=1, batch_size=1)
-        self.config['evaluation'].update(datasets=['aqua'], limit=1, mode='fixed')
+        self.config['evaluation'].update(datasets=['aqua'], limit=1)
         saved = self.request('/api/config', body={'config': self.config})
         self.assertEqual(saved['body']['config']['role_prompts'], prompts)
         boot = self.request('/api/bootstrap')['body']
@@ -273,10 +321,10 @@ class PlatformTests(unittest.TestCase):
         self.config["evaluation"].update(datasets=["gsm8k"], limit=1)
         training = self.service.submit("train", self.config)
         self.wait_for_idle()
-        self.assertEqual(self.service.public_job(training["id"])["summary"]["model_calls"], 9)
+        self.assertEqual(self.service.public_job(training["id"])["summary"]["model_calls"], 12)
         self.config["evaluation"]["checkpoint"] = f"job:{training['id']}"
-        preview = self.service.preview(self.config)
-        self.assertEqual([len(round["active"]) for round in preview["execution"]["rounds"]], [3, 3])
+        budget = self.service.evaluation_budget(self.config)
+        self.assertEqual(sum(budget["calls_by_agent"].values()), 7)
         plan = self.service.plan(self.config, "evaluate")
         self.assertEqual(plan["calls_by_group"], {"baseline": 9, "trained": 7})
         job = self.service.submit("evaluate", self.config)
@@ -287,16 +335,24 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(result["summary"][group]["model_calls"], calls)
 
     def test_evaluation_prunes_an_inactive_real_backend_before_credentials_are_required(self):
-        self.config["evaluation"].update(datasets=["gsm8k"], limit=1, node_prune_count=1)
-        self.config["models"]["agent_1"].update(backend="openai", model="requires-credentials")
+        self.config["topology"]["rounds"] = 1
+        self.config["training"].update(datasets=["gsm8k"], steps=1, batch_size=1, node_prune_count=1, lr=1e-4)
+        for spec in self.config["models"].values():
+            spec["mock_response"] = "The answer is 0"
+        training = self.service.submit("train", self.config)
+        self.wait_for_idle()
+        self.config["evaluation"].update(datasets=["gsm8k"], limit=1, compare=False, checkpoint=f"job:{training['id']}")
+        calls = self.service.evaluation_budget(self.config)["calls_by_agent"]
+        inactive = next(node for node, count in calls.items() if count == 0)
+        self.config["models"][inactive].update(backend="openai", model="requires-credentials")
         plan = self.service.plan(self.config, "evaluate")
-        self.assertEqual(plan["calls_by_agent"]["agent_1"], 0)
+        self.assertEqual(plan["calls_by_agent"][inactive], 0)
         self.assertEqual(plan["real_api_calls"], 0)
         job = self.service.submit("evaluate", self.config)
         self.wait_for_idle()
         result = self.service.public_job(job["id"])
         self.assertEqual(result["status"], "completed", result["message"])
-        self.assertEqual(result["summary"]["current"]["model_calls"], 7)
+        self.assertEqual(result["summary"]["current"]["model_calls"], 4)
 
     def test_aptbench_runs_as_evaluation_only_with_task_specific_prompts(self):
         dataset = 'aptbench_dr'
@@ -391,24 +447,24 @@ class PlatformTests(unittest.TestCase):
         self.config['models']['agent_1'].update(backend='openai', model='test-model', timeout=60)
         self.service.store.save(self.config, {'agent_1': 'private-stub-key'})
         plan = self.service.plan(self.config, 'train')
-        self.assertEqual(plan['real_api_calls'], 2)
-        self.assertEqual(plan['real_api_attempt_limit'], 4)
+        self.assertEqual(plan['real_api_calls'], 4)
+        self.assertEqual(plan['real_api_attempt_limit'], 8)
         disabled = copy.deepcopy(self.config)
         disabled['training']['retry_transient'] = False
-        self.assertEqual(self.service.plan(disabled, 'train')['real_api_attempt_limit'], 2)
+        self.assertEqual(self.service.plan(disabled, 'train')['real_api_attempt_limit'], 4)
 
         request = Request('POST', 'https://example.com/v1/chat/completions')
         timeout = OpenAITimeoutError(request)
         missing = OpenAIModelNotFoundError('private-response-body', response=Response(404, request=request), body=None)
         answer = AIMessage(content='The answer is 5', usage_metadata={'input_tokens': 3, 'output_tokens': 4, 'total_tokens': 7})
-        for failures, status, attempts in (([timeout], 'completed', 3), ([timeout, timeout], 'failed', 2),
+        for failures, status, attempts in (([timeout], 'completed', 5), ([timeout, timeout], 'failed', 2),
                                           ([missing], 'failed', 1)):
             with self.subTest(failures=failures, status=status):
                 def factory(settings, **kwargs):
                     return ModelAdapter(FakeListChatModel(responses=['The answer is 5']), settings)
 
                 with patch('ad_l.platform_service.create_model', side_effect=factory), \
-                        patch('ad_l.models.ModelAdapter.invoke', side_effect=[*failures, *([answer] * 9)]):
+                        patch('ad_l.models.ModelAdapter.invoke', side_effect=[*failures, *([answer] * 18)]):
                     job = self.service.submit('train', self.config, allow_real_api=True)
                     self.wait_for_idle()
                 record = self.service.export(job['id'])
@@ -420,7 +476,7 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual(first_call['retry_error_type'], None if failures[0] is missing else 'OpenAITimeoutError')
                 if status == 'completed':
                     self.assertEqual(summary['completed_steps'], 1)
-                    self.assertEqual(summary['summary']['model_calls'], 9)
+                    self.assertEqual(summary['summary']['model_calls'], 12)
                     self.assertGreater(summary['summary']['known_usage']['total_tokens'], 0)
                 elif failures[0] is missing:
                     self.assertIn('接口找不到该模型', summary['message'])
@@ -474,7 +530,7 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request('/api/bootstrap', host='evil.example:8765')['status'], 403)
         self.assertEqual(self.request('/api/config', body={'config': self.config})['status'], 200)
         plan = self.request('/api/plan', body={'config': self.config, 'kind': 'train'})
-        self.assertEqual(plan['body']['model_calls'], 36)
+        self.assertEqual(plan['body']['model_calls'], 72)
 
 
 if __name__ == '__main__':

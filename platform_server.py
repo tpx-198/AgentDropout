@@ -62,6 +62,7 @@ def make_handler(service, token):
                     examples["FinalRefer"] = PROMPTS["decision"]["system"]
                     self._reply(200, {**service.store.public(), "token": token, "datasets": service.dataset_catalog(),
                                       "node_pruning": True, "team_preserving_import": True, "evaluation_continues_on_transient": True,
+                                      "task_routing": True,
                                       "roles": list(ROLE_CYCLE), "role_examples": examples,
                                       "jobs": service.history(), "checkpoints": service.checkpoints()})
                 elif path == "/api/jobs":
@@ -106,8 +107,8 @@ def make_handler(service, token):
                     result = service.store.save(body["config"], body.get("keys"), body.get("clear_keys"))
                 elif path == "/api/import-config":
                     result = service.import_local_config()
-                elif path == "/api/preview":
-                    result = service.preview(body["config"])
+                elif path == "/api/evaluation-budget":
+                    result = service.evaluation_budget(body["config"])
                 elif path == "/api/plan":
                     result = service.plan(body["config"], body["kind"])
                 elif path == "/api/checkpoint-settings":

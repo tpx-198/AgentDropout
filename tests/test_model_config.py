@@ -126,9 +126,9 @@ class AgentAPIConfigTests(unittest.TestCase):
                     contextlib.redirect_stdout(output):
                 module.main()
             plan = json.loads(output.getvalue())
-            self.assertEqual(plan['planned_real_api_calls'], 9 if filename == 'run.py' else 54)
+            self.assertEqual(plan['planned_real_api_calls'], 9 if filename == 'run.py' else 108)
             self.assertEqual(set(plan['agent_api_config']['nodes']), {'agent_1', 'agent_2', 'agent_3', 'agent_4', 'final'})
-            self.assertEqual(plan['planned_model_calls_by_agent']['final'], 1 if filename == 'run.py' else 6)
+            self.assertEqual(plan['planned_model_calls_by_agent']['final'], 1 if filename == 'run.py' else 12)
 
     def test_mock_config_drives_cli_outputs_and_training_checkpoint(self):
         team = create_team()

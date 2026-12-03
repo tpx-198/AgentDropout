@@ -11,6 +11,7 @@ import torch
 
 from ad_l.cli import ROOT, add_arguments, adapters_from_args, print_plan, resolve_policy
 from ad_l.roles import PROMPTS
+from ad_l.routing import fit_router, routing_profile
 from ad_l.topology import save_policy
 from ad_l.training import load_examples, train_step
 from ad_l.datasets import TRAIN_DATASETS, load_training_mix
@@ -18,7 +19,7 @@ from ad_l.model_config import load_agent_config, model_call_plan
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add_arguments(parser)
     data_source = parser.add_mutually_exclusive_group()
     data_source.add_argument("--data", type=Path, help="One legacy GSM8K or normalized training JSONL file")
@@ -30,6 +31,7 @@ def main():
     parser.add_argument("--lr", type=float, default=0.05)
     parser.add_argument("--sparsity", type=float, default=0.01)
     parser.add_argument("--prune-rate", type=float, default=0.25)
+    parser.add_argument("--node-prune-count", type=int, default=0, help="Discussion agents pruned per round after training")
     parser.add_argument("--retry-transient", action=argparse.BooleanOptionalAction, default=True,
                         help="Retry timed-out or disconnected model requests once during training (default: enabled)")
     parser.add_argument("--output", type=Path, default=ROOT / "checkpoints/topology.pt")
@@ -53,7 +55,8 @@ def main():
             examples, dataset = load_examples(args.data, args.limit, args.seed)
         else:
             examples, dataset = load_training_mix(args.data_dir, args.datasets or TRAIN_DATASETS, args.limit, args.seed)
-        plan = print_plan(policy, team, args.steps * args.batch_size)
+        plan = print_plan(policy, team, 2 * args.steps * args.batch_size)
+        plan["training_rollouts_per_example"] = 2
         plan["node_prune_count"] = args.node_prune_count
         plan["planned_real_api_calls"] = plan["planned_model_calls"] if args.deepseek else 0
         plan["dataset"] = dataset
@@ -84,16 +87,19 @@ def main():
                 "metrics_kind": metrics_kind,
                 "prompt_source": PROMPTS["source"], "history": history, "pruning": None,
                 "versions": {name: version(name) for name in ("torch", "langgraph", "langchain-core", "langchain-deepseek")}}
+    profile = routing_profile(team, metadata["settings"])
     for step in range(args.steps):
         batch = [examples[(step * args.batch_size + offset) % len(examples)] for offset in range(args.batch_size)]
         report = train_step(policy, optimizer, batch, adapters, generator, sparsity=args.sparsity,
                             temperature=args.sampling_temperature, allow_real_api=args.deepseek or args.allow_real_api,
                             roles=metadata["roles"], role_prompts=metadata["role_prompts"],
-                            retry_transient=args.retry_transient)
+                            retry_transient=args.retry_transient, routing_offset=step * args.batch_size)
         history.append({"step": step + 1, **report})
         real_calls = sum(episode["result"]["real_api_calls"] for item in history for episode in item["episodes"])
         metadata.update(real_api_calls=real_calls, completed_steps=step + int(report["status"] == "success"),
                         status="running" if report["status"] == "success" else "failed")
+        if report["status"] == "success":
+            metadata["task_router"] = fit_router(history, profile)
         save_policy(args.output, policy, metadata)
         print(f"Step {step + 1}/{args.steps} | status {report['status']} | loss {report.get('loss')} | real calls {real_calls}")
         if report["status"] != "success":

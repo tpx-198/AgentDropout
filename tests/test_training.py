@@ -84,7 +84,25 @@ class TrainingTests(unittest.TestCase):
                     patch('dotenv.load_dotenv', side_effect=AssertionError('dotenv loaded')), contextlib.redirect_stdout(output):
                 module.main()
             plan = json.loads(output.getvalue())
-            self.assertEqual(plan['planned_real_api_calls'], 9 if filename == 'run.py' else 54)
+            self.assertEqual(plan['planned_real_api_calls'], 9 if filename == 'run.py' else 108)
+
+    def test_run_selects_a_different_graph_for_a_different_task(self):
+        spec = importlib.util.spec_from_file_location('routing_entry', ROOT / 'run.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        plans = []
+        for task in ('计算 3 + 2', 'Verify and compare the claims.', 'Analyze the implementation and code.'):
+            output = io.StringIO()
+            with patch.object(sys, 'argv', ['run.py', '--task', task, '--plan']), contextlib.redirect_stdout(output):
+                module.main()
+            plans.append(json.loads(output.getvalue()))
+        self.assertEqual([plan['routing']['route'] for plan in plans], ['compact', 'chain', 'star'])
+        self.assertEqual([plan['planned_model_calls'] for plan in plans], [3, 9, 9])
+        self.assertNotEqual(plans[1]['execution'], plans[2]['execution'])
+        with patch.object(sys, 'argv', ['run.py', '--topology', 'chain']), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                module.main()
+        self.assertEqual(error.exception.code, 2)
 
     def test_training_checkpoint_and_run_work_without_tests_directory(self):
         with tempfile.TemporaryDirectory() as directory:

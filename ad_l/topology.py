@@ -124,6 +124,7 @@ class EdgePolicy(nn.Module):
     def __init__(self, config: TopologyConfig):
         super().__init__()
         self.config = config
+        self.task_router = None
         spatial, temporal = candidate_masks(config)
         self.register_buffer("node_mask", torch.ones(config.rounds, config.workers, dtype=torch.bool))
         initial_logit = math.log(config.initial_weight / (1 - config.initial_weight))
@@ -285,6 +286,21 @@ def load_policy(path: Path):
         if not torch.isfinite(value).all():
             raise ValueError("Checkpoint contains nonfinite values")
     policy.load_state_dict(state)
+    router = payload["metadata"].get("task_router")
+    if isinstance(router, dict) and router.get("version") == 1 and isinstance(router.get("profile"), str):
+        from ad_l.routing import FEATURES, ROUTES
+
+        models = router.get("models")
+        if not isinstance(models, dict) or set(models) - set(ROUTES) or any(
+            not isinstance(model, dict) or type(model.get("samples")) is not int or model["samples"] < 1
+            or not isinstance(model.get("utility"), list)
+            or any(not isinstance(values, list) or len(values) != FEATURES or
+                   any(type(value) not in (float, int) or not math.isfinite(value) for value in values)
+                   for values in (model["utility"], model.get("cost")) if values is not None)
+            for model in models.values()
+        ):
+            raise ValueError("Invalid task router checkpoint")
+        policy.task_router = router
     if not policy.node_mask.any(dim=1).all():
         raise ValueError("Checkpoint disables every discussion agent in a round")
     if any((getattr(policy, f"{kind}_mask") & ~allowed).any() for kind, allowed in policy._node_edge_masks().items()):
