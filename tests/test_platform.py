@@ -60,7 +60,8 @@ class PlatformTests(unittest.TestCase):
         public = self.service.store.save(self.config, {'agent_1': 'private-test-credential'})
         self.assertTrue(public['key_present']['agent_1'])
         self.assertNotIn('private-test-credential', json.dumps(public))
-        self.assertEqual(os.stat(self.service.store.path).st_mode & 0o777, 0o600)
+        if os.name == 'posix':
+            self.assertEqual(os.stat(self.service.store.path).st_mode & 0o777, 0o600)
         reopened = SettingsStore(self.service.store.path)
         self.assertTrue(reopened.public()['key_present']['agent_1'])
         public = reopened.save(self.config, clear_keys=['agent_1'])

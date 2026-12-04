@@ -10,6 +10,7 @@ import re
 import secrets
 import threading
 from urllib.parse import urlsplit
+from urllib.error import URLError
 import webbrowser
 from urllib.request import build_opener, ProxyHandler
 
@@ -137,12 +138,16 @@ def main():
     try:
         server = ThreadingHTTPServer(("127.0.0.1", args.port), BaseHTTPRequestHandler)
     except OSError as error:
-        if error.errno != errno.EADDRINUSE:
+        if error.errno not in {errno.EADDRINUSE, 10048} and getattr(error, "winerror", None) != 10048:
             raise
         url = f"http://127.0.0.1:{args.port}"
-        with build_opener(ProxyHandler({})).open(f"{url}/api/health", timeout=3) as response:
-            if json.load(response).get("app") != "ad-l-platform":
-                raise SystemExit("本地端口被其他程序使用，请关闭占用 8765 端口的程序")
+        try:
+            with build_opener(ProxyHandler({})).open(f"{url}/api/health", timeout=3) as response:
+                existing = json.load(response)
+        except (URLError, OSError, ValueError):
+            existing = None
+        if not isinstance(existing, dict) or existing.get("app") != "ad-l-platform":
+            raise SystemExit(f"本地端口 {args.port} 已被占用，请用 --port 8766 等参数更换端口")
         if not args.no_browser:
             webbrowser.open(url)
         print(f"AD-L 评测平台已在运行 {url}", flush=True)

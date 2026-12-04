@@ -3,7 +3,28 @@
 使用 LangChain 接入模型，LangGraph 执行通信流程，PyTorch 学习边权重。
 默认共 5 个智能体，依次为 Math Solver、Mathematical Analyst、Programming Expert、Inspector、FinalRefer。前 4 个参与讨论，最后一个汇总。可在「实验工作台」或「训练与评测」设置 2～32 个初始智能体，总数包含 1 个汇总节点。
 
-（本地）日常实验可直接双击项目中的 `启动评测平台.command`。平台会启动本机服务并打开浏览器，默认地址为 `http://127.0.0.1:8765`，使用已有的 `ad-l` 环境。
+## 启动评测平台
+
+从 GitHub 克隆项目或下载 ZIP 后解压。安装 **CPython 3.10–3.12**，推荐 3.11，然后在项目目录运行启动入口。
+
+| 系统 | 启动方式 |
+| --- | --- |
+| macOS（Apple Silicon） | 双击 `启动评测平台.command`，或运行 `python3 launch_platform.py` |
+| Windows（x64） | 双击 `start-platform.bat`，或在 PowerShell 运行 `py -3.11 launch_platform.py` |
+| Linux | 运行 `python3 launch_platform.py`。若系统缺少 `venv`，先安装发行版提供的 Python venv 组件 |
+
+首次启动需要联网，启动器会在项目内创建 `.venv` 并安装依赖。安装结束后会打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。使用期间请保持启动终端打开。可以添加 `--no-browser` 只启动服务，或用 `--port 8766` 换端口。
+
+如果已在 Conda 或其他 Python 环境装好依赖，可在该环境直接运行 `python platform_server.py`。**Intel Mac** 可用 Conda 安装相同版本的 CPU PyTorch，再启动平台。
+
+```bash
+conda create -n ad-l --override-channels -c conda-forge python=3.11 pytorch-cpu=2.5.1 pip
+conda activate ad-l
+python -m pip install -r requirements.txt
+python platform_server.py
+```
+
+每位使用者都在自己的电脑上运行平台，项目自带 GSM8K、AQuA、SVAMP 和 MultiArith 数据。首次打开即可用模拟模型运行实验。需要使用真实模型时，在「智能体与模型」填自己的服务地址和 API 密钥。
 
 - 实验工作台设置智能体数量、讨论轮数、初始边权重与随机种子。运行记录展示每道题实际使用的通信图。
 - 智能体与模型页面可为每个节点自定义角色名称和职责，并设置服务类型、模型名称、API 地址和密钥。也可按当前团队的节点 ID 导入 `configs/agents.json` 与本地 `.env` 中对应的 API 配置。
@@ -13,7 +34,7 @@
 
 平台默认使用本地模拟。使用真实模型时，在页面保存各节点配置与密钥，再勾选本次任务允许真实 API 调用。运行计划会展示调用上限。模拟或混合后端的结果标为诊断指标，全部为真实模型时计算评测正确率。
 
-（平台设置、密钥和实验记录位于 `platform_state/`，该目录已加入 Git 忽略规则。密钥以本地明文文件保存，目录权限为 `0700`，设置文件权限为 `0600`。页面返回密钥是否已保存的状态，实验导出包含模型参数及调用记录。平台绑定本机回环地址，适用于本机单用户实验。取消任务会等待当前模型请求结束，并保留成功训练步骤的检查点。）
+平台设置、密钥和实验记录位于 `platform_state/`，该目录已加入 Git 忽略规则。密钥以本地明文保存。macOS 和 Linux 上目录权限为 `0700`，设置文件权限为 `0600`。Windows 上遵循本地目录的访问权限。平台绑定本机回环地址，适用于本机单用户实验。取消任务会等待当前模型请求结束，并保留成功训练步骤的检查点。
 
 ```bash
 conda activate ad-l

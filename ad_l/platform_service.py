@@ -33,7 +33,8 @@ def atomic_json(path: Path, value):
     try:
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as stream:
             temporary = Path(stream.name)
-            os.chmod(temporary, 0o600)
+            if os.name == "posix":
+                os.chmod(temporary, 0o600)
             json.dump(value, stream, ensure_ascii=False, allow_nan=False)
         os.replace(temporary, path)
     finally:
@@ -144,7 +145,8 @@ class SettingsStore:
         self.path = path
         self.lock = threading.RLock()
         path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(path.parent, 0o700)
+        if os.name == "posix":
+            os.chmod(path.parent, 0o700)
         if path.exists():
             self.state = json.loads(path.read_text(encoding="utf-8"))
             self.state["config"] = validate_config(self.state["config"])
